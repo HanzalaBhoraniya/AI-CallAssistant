@@ -1,13 +1,18 @@
 # Add project specific ProGuard rules here.
-# You can control the set of applied rules in the gradle build file.
 # https://developer.android.com/studio/write/proguard-rules.html
 
-# Keep JNI native methods
 -keeppackagename com.latens0x.silentcallai
 -keepclasseswithmembernames class * {
     native <methods>;
 }
 
-# Keep models and data classes
+# Keep models, serialization, Room, sherpa-onnx, llama-android, and Linphone JNI classes
 -keep class com.latens0x.silentcallai.data.** { *; }
 -keep class com.latens0x.silentcallai.models.** { *; }
+-keep class com.latens0x.silentcallai.ai.** { *; }
+-keep class com.k2fsa.sherpa.onnx.** { *; }
+-keep class dev.ffmpegkit.llama.** { *; }
+-keep class org.linphone.core.** { *; }
+-keepattributes *Annotation*, InnerClasses
+-dontwarn org.linphone.**
+-dontwarn com.k2fsa.sherpa.onnx.**

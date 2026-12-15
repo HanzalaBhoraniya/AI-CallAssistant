@@ -8,5 +8,9 @@ data class TelemetryState(
     val appPssMb: Long = 0L,
     val appNativePssMb: Long = 0L,
     val appJavaPssMb: Long = 0L,
+    val activeAiRamMb: Long = 0L,
+    val isAiWarm: Boolean = false,
+    val availableStorageGb: Float = 0f,
+    val totalStorageGb: Float = 0f,
     val isLowMemory: Boolean = false
 )
