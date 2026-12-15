@@ -9,16 +9,20 @@ import com.latens0x.silentcallai.telephony.CallRingObserver
 
 class SilentCallApplication : Application() {
 
+    val crashDiagnostics: CrashDiagnostics by lazy { CrashDiagnostics(this) }
     val settingsRepository: SettingsRepository by lazy { SettingsRepository(this) }
     val database: AppDatabase by lazy { AppDatabase.getInstance(this) }
     val modelManager: ModelManager by lazy { ModelManager(this) }
-    val voiceAgentEngine: VoiceAgentEngine by lazy { VoiceAgentEngine(modelManager) }
+    val voiceAgentEngine: VoiceAgentEngine by lazy {
+        VoiceAgentEngine(modelManager, crashDiagnostics)
+    }
     val callRingObserver: CallRingObserver by lazy {
         CallRingObserver(this, settingsRepository, modelManager, voiceAgentEngine)
     }
 
     override fun onCreate() {
         super.onCreate()
+        crashDiagnostics.installGlobalUncaughtHandler()
         CallNotificationManager.createNotificationChannel(this)
         callRingObserver.registerIfPermitted()
     }

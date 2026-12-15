@@ -1,5 +1,9 @@
 package com.latens0x.silentcallai.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -90,6 +94,7 @@ fun DashboardScreen(
     }
     val sandboxState by sandboxController.uiState.collectAsState()
     var typedCallerLine by remember { mutableStateOf("") }
+    var lastCrashReport by remember { mutableStateOf(app.crashDiagnostics.readLastReport()) }
 
     var telemetry by remember {
         mutableStateOf(
@@ -132,6 +137,50 @@ fun DashboardScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        // Persisted Crash / Native Load Diagnostics Banner
+        lastCrashReport?.let { report ->
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Last Crash / Native Load Diagnostics",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = AccentRed
+                    )
+                    Text(
+                        text = report,
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                clipboard.setPrimaryClip(ClipData.newPlainText("SilentCall Crash Log", report))
+                                Toast.makeText(context, "Diagnostics copied", Toast.LENGTH_SHORT).show()
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Copy Log")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                app.crashDiagnostics.clearReports()
+                                lastCrashReport = null
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Dismiss")
+                        }
+                    }
+                }
+            }
+        }
+
         // Status Pills Row
         Row(
             modifier = Modifier.fillMaxWidth(),

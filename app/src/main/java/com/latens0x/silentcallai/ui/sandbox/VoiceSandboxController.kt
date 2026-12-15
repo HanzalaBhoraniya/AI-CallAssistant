@@ -61,45 +61,62 @@ class VoiceSandboxController(
                 _uiState.value = _uiState.value.copy(partialTranscript = partial)
             }
         }
+        scope.launch {
+            voiceAgentEngine.preWarmStepText.collect { step ->
+                if (_uiState.value.isBusy && !_uiState.value.isSessionActive && step.isNotBlank()) {
+                    _uiState.value = _uiState.value.copy(statusMessage = step)
+                }
+            }
+        }
     }
 
     fun startSandboxSession() {
         if (_uiState.value.isBusy || _uiState.value.isSessionActive) return
         scope.launch {
-            _uiState.value = _uiState.value.copy(
-                isBusy = true,
-                statusMessage = "Pre-warming Qwen3, Zipformer STT, Silero VAD & Kokoro TTS...",
-                transcript = emptyList()
-            )
+            try {
+                _uiState.value = _uiState.value.copy(
+                    isBusy = true,
+                    statusMessage = "Pre-warming Qwen3, Kokoro TTS, Zipformer STT & Silero VAD...",
+                    transcript = emptyList()
+                )
 
-            val warmed = voiceAgentEngine.preWarm()
-            if (!warmed) {
+                val warmed = voiceAgentEngine.preWarm()
+                if (!warmed) {
+                    val err = voiceAgentEngine.lastLoadError.value
+                        ?: "Models missing. Download all 4 models in the Models tab first."
+                    _uiState.value = _uiState.value.copy(
+                        isBusy = false,
+                        statusMessage = err
+                    )
+                    return@launch
+                }
+
+                sessionStartMs = System.currentTimeMillis()
+                val settings = settingsRepository.getCurrentSettings()
+                val greeting = settings.resolvedGreeting()
+                val turns = listOf(ChatTurn("AI", greeting))
+
+                voiceAgentEngine.onBargeInListener = {
+                    stopPlaybackNow()
+                }
+
+                _uiState.value = _uiState.value.copy(
+                    isSessionActive = true,
+                    isBusy = false,
+                    transcript = turns,
+                    statusMessage = "Sandbox warm & active. Speak via Mic or type a simulated caller line."
+                )
+
+                val greetingAudio = voiceAgentEngine.synthesizeSentence(greeting, 24000)
+                if (greetingAudio != null) {
+                    playAudio(greetingAudio.first, greetingAudio.second)
+                }
+            } catch (t: Throwable) {
+                t.printStackTrace()
                 _uiState.value = _uiState.value.copy(
                     isBusy = false,
-                    statusMessage = "Models missing. Download all 4 models in the Models tab first."
+                    statusMessage = "Sandbox error: ${t::class.java.simpleName}: ${t.message}"
                 )
-                return@launch
-            }
-
-            sessionStartMs = System.currentTimeMillis()
-            val settings = settingsRepository.getCurrentSettings()
-            val greeting = settings.resolvedGreeting()
-            val turns = listOf(ChatTurn("AI", greeting))
-
-            voiceAgentEngine.onBargeInListener = {
-                stopPlaybackNow()
-            }
-
-            _uiState.value = _uiState.value.copy(
-                isSessionActive = true,
-                isBusy = false,
-                transcript = turns,
-                statusMessage = "Sandbox warm & active. Speak via Mic or type a simulated caller line."
-            )
-
-            val greetingAudio = voiceAgentEngine.synthesizeSentence(greeting, 24000)
-            if (greetingAudio != null) {
-                playAudio(greetingAudio.first, greetingAudio.second)
             }
         }
     }
@@ -193,38 +210,46 @@ class VoiceSandboxController(
     }
 
     private suspend fun handleCallerUtterance(utterance: String) {
-        val updatedWithCaller = _uiState.value.transcript + ChatTurn("Caller", utterance)
-        _uiState.value = _uiState.value.copy(
-            isBusy = true,
-            transcript = updatedWithCaller,
-            statusMessage = "Qwen3 thinking -> Kokoro synthesizing..."
-        )
+        try {
+            val updatedWithCaller = _uiState.value.transcript + ChatTurn("Caller", utterance)
+            _uiState.value = _uiState.value.copy(
+                isBusy = true,
+                transcript = updatedWithCaller,
+                statusMessage = "Qwen3 thinking -> Kokoro synthesizing..."
+            )
 
-        val settings = settingsRepository.getCurrentSettings()
-        voiceAgentEngine.streamReplySentences(
-            callerUtterance = utterance,
-            history = updatedWithCaller,
-            ownerName = settings.ownerName
-        ).collect { sentence ->
-            if (!voiceAgentEngine.bargeInTriggered.get()) {
-                _uiState.value = _uiState.value.copy(
-                    transcript = _uiState.value.transcript + ChatTurn("AI", sentence)
-                )
-                val ttsAudio = voiceAgentEngine.synthesizeSentence(sentence, 24000)
-                if (ttsAudio != null && !voiceAgentEngine.bargeInTriggered.get()) {
-                    playAudio(ttsAudio.first, ttsAudio.second)
+            val settings = settingsRepository.getCurrentSettings()
+            voiceAgentEngine.streamReplySentences(
+                callerUtterance = utterance,
+                history = updatedWithCaller,
+                ownerName = settings.ownerName
+            ).collect { sentence ->
+                if (!voiceAgentEngine.bargeInTriggered.get()) {
+                    _uiState.value = _uiState.value.copy(
+                        transcript = _uiState.value.transcript + ChatTurn("AI", sentence)
+                    )
+                    val ttsAudio = voiceAgentEngine.synthesizeSentence(sentence, 24000)
+                    if (ttsAudio != null && !voiceAgentEngine.bargeInTriggered.get()) {
+                        playAudio(ttsAudio.first, ttsAudio.second)
+                    }
                 }
             }
-        }
 
-        _uiState.value = _uiState.value.copy(
-            isBusy = false,
-            statusMessage = if (_uiState.value.isMicListening) {
-                "Listening at 16 kHz..."
-            } else {
-                "Reply complete. Continue speaking/typing or End & Summarize."
-            }
-        )
+            _uiState.value = _uiState.value.copy(
+                isBusy = false,
+                statusMessage = if (_uiState.value.isMicListening) {
+                    "Listening at 16 kHz..."
+                } else {
+                    "Reply complete. Continue speaking/typing or End & Summarize."
+                }
+            )
+        } catch (t: Throwable) {
+            t.printStackTrace()
+            _uiState.value = _uiState.value.copy(
+                isBusy = false,
+                statusMessage = "Reply error: ${t::class.java.simpleName}: ${t.message}"
+            )
+        }
     }
 
     fun endAndSummarizeSession() {

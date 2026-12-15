@@ -99,6 +99,8 @@ class ModelManager(private val context: Context) {
         val tokens = findFileRecursive(dir, "tokens.txt") ?: return null
         val dataDir = findDirectoryRecursive(dir, "espeak-ng-data") ?: return null
         if (dataDir.listFiles().isNullOrEmpty()) return null
+        val phontab = File(dataDir, "phontab")
+        if (!phontab.exists() || phontab.length() == 0L) return null
         return TtsModelPaths(
             modelPath = model.absolutePath,
             voicesPath = voices.absolutePath,
@@ -294,6 +296,10 @@ class ModelManager(private val context: Context) {
                         var entry = tarIn.nextEntry
                         val buffer = ByteArray(64 * 1024)
                         while (entry != null) {
+                            if (entry.isSymbolicLink || entry.isLink) {
+                                entry = tarIn.nextEntry
+                                continue
+                            }
                             // Strip top-level folder (e.g. kokoro-en-v0_19/...) for predictable paths
                             val cleanName = entry.name.trimStart('/').let { name ->
                                 val slashIdx = name.indexOf('/')

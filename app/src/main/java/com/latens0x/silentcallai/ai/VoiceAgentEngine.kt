@@ -17,6 +17,7 @@ import com.k2fsa.sherpa.onnx.VadModelConfig
 import com.latens0x.silentcallai.ai.audio.AudioResampler
 import com.latens0x.silentcallai.ai.audio.PcmRingBuffer
 import com.latens0x.silentcallai.core.AppConstants
+import com.latens0x.silentcallai.core.CrashDiagnostics
 import com.latens0x.silentcallai.data.ChatTurn
 import com.latens0x.silentcallai.models.ModelManager
 import dev.ffmpegkit.llama.Llama
@@ -59,7 +60,10 @@ data class CallerAudioResult(
     val bargeInTriggered: Boolean
 )
 
-class VoiceAgentEngine(private val modelManager: ModelManager) {
+class VoiceAgentEngine(
+    private val modelManager: ModelManager,
+    private val diagnostics: CrashDiagnostics? = null
+) {
 
     private val lifecycleMutex = Mutex()
     private val inferenceMutex = Mutex()
@@ -88,6 +92,12 @@ class VoiceAgentEngine(private val modelManager: ModelManager) {
     private val _livePartialTranscript = MutableStateFlow("")
     val livePartialTranscript: StateFlow<String> = _livePartialTranscript.asStateFlow()
 
+    private val _lastLoadError = MutableStateFlow<String?>(null)
+    val lastLoadError: StateFlow<String?> = _lastLoadError.asStateFlow()
+
+    private val _preWarmStepText = MutableStateFlow("")
+    val preWarmStepText: StateFlow<String> = _preWarmStepText.asStateFlow()
+
     fun isWarm(): Boolean =
         llamaModel?.isLoaded == true && vad != null && recognizer != null && tts != null
 
@@ -112,12 +122,20 @@ class VoiceAgentEngine(private val modelManager: ModelManager) {
             return@withLock true
         }
 
+        _lastLoadError.value = null
         val llmFile = modelManager.getLlmModelFile()
         val vadFile = modelManager.getVadModelFile()
         val sttPaths = modelManager.getSttModelPaths()
         val ttsPaths = modelManager.getTtsModelPaths()
 
         if (llmFile == null || vadFile == null || sttPaths == null || ttsPaths == null) {
+            val missing = buildList {
+                if (llmFile == null) add("Qwen3 LLM")
+                if (vadFile == null) add("Silero VAD")
+                if (sttPaths == null) add("Zipformer STT")
+                if (ttsPaths == null) add("Kokoro TTS")
+            }.joinToString(", ")
+            _lastLoadError.value = "Missing or incomplete model files: $missing"
             _engineState.value = AiEngineState.DORMANT
             return@withLock false
         }
@@ -125,10 +143,78 @@ class VoiceAgentEngine(private val modelManager: ModelManager) {
         _engineState.value = AiEngineState.WARMING_UP
         val pssBefore = Debug.MemoryInfo().also { Debug.getMemoryInfo(it) }
         baselineNativePssMb = pssBefore.nativePss.toLong() / 1024L
+        diagnostics?.startPreWarmTrace("Starting preWarm")
 
         return@withLock withContext(Dispatchers.IO) {
             try {
-                // 1. Silero VAD (16 kHz, windowSize = 512)
+                // 1. Qwen3-1.7B-Instruct Q4_K_M via llama.cpp (contextSize=1024 saves ~150MB RAM on 6GB device)
+                _preWarmStepText.value = "[1/4] Loading Qwen3-1.7B LLM..."
+                diagnostics?.appendPreWarmStep("[1/4] Loading Qwen3-1.7B (ctx=1024, threads=2)")
+                llamaModel = Llama.loadModel(
+                    modelPath = llmFile.absolutePath,
+                    config = LlamaConfig(
+                        contextSize = 1024,
+                        threads = 2,
+                        gpuLayers = 0,
+                        temperature = 0.7f,
+                        topP = 0.8f,
+                        topK = 20
+                    )
+                )
+
+                // 2. Kokoro-82M Neural TTS (numThreads=1 reduces ORT arena RAM)
+                _preWarmStepText.value = "[2/4] Loading Kokoro-82M TTS..."
+                diagnostics?.appendPreWarmStep("[2/4] Loading Kokoro TTS (threads=1)")
+                tts = OfflineTts(
+                    assetManager = null,
+                    config = OfflineTtsConfig(
+                        model = OfflineTtsModelConfig(
+                            kokoro = OfflineTtsKokoroModelConfig(
+                                model = ttsPaths.modelPath,
+                                voices = ttsPaths.voicesPath,
+                                tokens = ttsPaths.tokensPath,
+                                dataDir = ttsPaths.dataDirPath,
+                                lengthScale = 1.0f
+                            ),
+                            numThreads = 1,
+                            debug = false,
+                            provider = "cpu"
+                        ),
+                        maxNumSentences = 1
+                    )
+                )
+
+                // 3. Sherpa-ONNX Streaming Zipformer STT
+                _preWarmStepText.value = "[3/4] Loading Zipformer STT..."
+                diagnostics?.appendPreWarmStep("[3/4] Loading Zipformer STT (threads=1)")
+                val onlineRecognizer = OnlineRecognizer(
+                    assetManager = null,
+                    config = OnlineRecognizerConfig(
+                        featConfig = FeatureConfig(
+                            sampleRate = AppConstants.AI_SAMPLE_RATE,
+                            featureDim = 80
+                        ),
+                        modelConfig = OnlineModelConfig(
+                            transducer = OnlineTransducerModelConfig(
+                                encoder = sttPaths.encoderPath,
+                                decoder = sttPaths.decoderPath,
+                                joiner = sttPaths.joinerPath
+                            ),
+                            tokens = sttPaths.tokensPath,
+                            numThreads = 1,
+                            provider = "cpu",
+                            modelType = "zipformer"
+                        ),
+                        enableEndpoint = true,
+                        decodingMethod = "greedy_search"
+                    )
+                )
+                recognizer = onlineRecognizer
+                recognizerStream = onlineRecognizer.createStream()
+
+                // 4. Silero VAD (16 kHz, windowSize = 512)
+                _preWarmStepText.value = "[4/4] Loading Silero VAD..."
+                diagnostics?.appendPreWarmStep("[4/4] Loading Silero VAD")
                 vad = Vad(
                     assetManager = null,
                     config = VadModelConfig(
@@ -147,74 +233,20 @@ class VoiceAgentEngine(private val modelManager: ModelManager) {
                     )
                 )
 
-                // 2. Sherpa-ONNX Streaming Zipformer STT
-                val onlineRecognizer = OnlineRecognizer(
-                    assetManager = null,
-                    config = OnlineRecognizerConfig(
-                        featConfig = FeatureConfig(
-                            sampleRate = AppConstants.AI_SAMPLE_RATE,
-                            featureDim = 80
-                        ),
-                        modelConfig = OnlineModelConfig(
-                            transducer = OnlineTransducerModelConfig(
-                                encoder = sttPaths.encoderPath,
-                                decoder = sttPaths.decoderPath,
-                                joiner = sttPaths.joinerPath
-                            ),
-                            tokens = sttPaths.tokensPath,
-                            numThreads = 2,
-                            provider = "cpu",
-                            modelType = "zipformer"
-                        ),
-                        enableEndpoint = true,
-                        decodingMethod = "greedy_search"
-                    )
-                )
-                recognizer = onlineRecognizer
-                recognizerStream = onlineRecognizer.createStream()
-
-                // 3. Kokoro-82M Neural TTS
-                tts = OfflineTts(
-                    assetManager = null,
-                    config = OfflineTtsConfig(
-                        model = OfflineTtsModelConfig(
-                            kokoro = OfflineTtsKokoroModelConfig(
-                                model = ttsPaths.modelPath,
-                                voices = ttsPaths.voicesPath,
-                                tokens = ttsPaths.tokensPath,
-                                dataDir = ttsPaths.dataDirPath,
-                                lengthScale = 1.0f
-                            ),
-                            numThreads = 2,
-                            debug = false,
-                            provider = "cpu"
-                        ),
-                        maxNumSentences = 1
-                    )
-                )
-
-                // 4. Qwen3-1.7B-Instruct Q4_K_M via llama.cpp (2 threads for Cortex-A76 cores)
-                llamaModel = Llama.loadModel(
-                    modelPath = llmFile.absolutePath,
-                    config = LlamaConfig(
-                        contextSize = 2048,
-                        threads = 2,
-                        gpuLayers = 0,
-                        temperature = 0.7f,
-                        topP = 0.8f,
-                        topK = 20
-                    )
-                )
-
                 _livePartialTranscript.value = ""
                 vadScratchBuffer.clear()
                 bargeInTriggered.set(false)
                 isSpeakingTts.set(false)
                 outboundRingBuffer.clear()
+                _preWarmStepText.value = "All 4 models loaded"
+                diagnostics?.markPreWarmComplete()
                 _engineState.value = AiEngineState.READY
                 true
-            } catch (e: Exception) {
-                e.printStackTrace()
+            } catch (t: Throwable) {
+                t.printStackTrace()
+                val msg = "${t::class.java.simpleName}: ${t.message ?: "Unknown native/load error"} (step: ${_preWarmStepText.value})"
+                _lastLoadError.value = msg
+                diagnostics?.recordCrash("VoiceAgentEngine.preWarm", t)
                 releaseAllInternal()
                 _engineState.value = AiEngineState.DORMANT
                 false
@@ -378,6 +410,7 @@ class VoiceAgentEngine(private val modelManager: ModelManager) {
         val collectedChunks = mutableListOf<FloatArray>()
 
         try {
+            val ttsNativeRate = currentTts.sampleRate()
             val generated = currentTts.generateWithCallback(
                 text = sentence,
                 sid = 0,
@@ -386,8 +419,8 @@ class VoiceAgentEngine(private val modelManager: ModelManager) {
                 if (bargeInTriggered.get()) {
                     0 // Abort synthesis immediately on caller barge-in
                 } else {
-                    val resampled = if (currentTts.sampleRate() != targetSampleRate) {
-                        AudioResampler.resample(chunk, currentTts.sampleRate(), targetSampleRate)
+                    val resampled = if (ttsNativeRate != targetSampleRate) {
+                        AudioResampler.resample(chunk, ttsNativeRate, targetSampleRate)
                     } else {
                         chunk
                     }
@@ -413,6 +446,11 @@ class VoiceAgentEngine(private val modelManager: ModelManager) {
                 }
             }
             fullAudio to targetSampleRate
+        } catch (t: Throwable) {
+            t.printStackTrace()
+            _lastLoadError.value = "TTS failed: ${t::class.java.simpleName}: ${t.message}"
+            diagnostics?.recordCrash("VoiceAgentEngine.synthesizeSentence", t)
+            null
         } finally {
             isSpeakingTts.set(false)
         }
