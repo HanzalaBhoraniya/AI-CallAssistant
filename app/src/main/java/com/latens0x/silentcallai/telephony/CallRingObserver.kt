@@ -1,7 +1,10 @@
 package com.latens0x.silentcallai.telephony
 
 import android.Manifest
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
 import android.telephony.PhoneStateListener
@@ -22,7 +25,8 @@ import kotlinx.coroutines.launch
 
 /**
  * Watches cellular SIM state:
- * - At 0s CALL_STATE_RINGING: pre-warms AI models into RAM if assistant is armed.
+ * - At 0s CALL_STATE_RINGING: captures cellular caller number in CallContextHolder and
+ *   pre-warms AI models into RAM if assistant is armed.
  * - On CALL_STATE_OFFHOOK (user answered) or CALL_STATE_IDLE (caller hung up before 20s forward):
  *   immediately unloads AI models if no active SIP session is running.
  */
@@ -44,6 +48,19 @@ class CallRingObserver(
     @Suppress("DEPRECATION")
     private var legacyListener: PhoneStateListener? = null
 
+    // BroadcastReceiver captures EXTRA_INCOMING_NUMBER on Android 12+ when READ_CALL_LOG is granted
+    private val phoneStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context?, intent: Intent?) {
+            if (intent?.action != TelephonyManager.ACTION_PHONE_STATE_CHANGED) return
+            val stateStr = intent.getStringExtra(TelephonyManager.EXTRA_STATE)
+            @Suppress("DEPRECATION")
+            val incomingNumber = intent.getStringExtra(TelephonyManager.EXTRA_INCOMING_NUMBER)
+            if (stateStr == TelephonyManager.EXTRA_STATE_RINGING) {
+                CallContextHolder.recordSimRing(incomingNumber)
+            }
+        }
+    }
+
     fun registerIfPermitted(): Boolean {
         if (registered) return true
         val granted = ContextCompat.checkSelfPermission(
@@ -51,6 +68,14 @@ class CallRingObserver(
             Manifest.permission.READ_PHONE_STATE
         ) == PackageManager.PERMISSION_GRANTED
         if (!granted) return false
+
+        val filter = IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED)
+        ContextCompat.registerReceiver(
+            context,
+            phoneStateReceiver,
+            filter,
+            ContextCompat.RECEIVER_EXPORTED
+        )
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             registerApi31()
@@ -63,6 +88,7 @@ class CallRingObserver(
 
     fun unregister() {
         if (!registered) return
+        runCatching { context.unregisterReceiver(phoneStateReceiver) }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             (api31Callback as? TelephonyCallback)?.let {
                 telephonyManager.unregisterTelephonyCallback(it)
@@ -82,7 +108,7 @@ class CallRingObserver(
     private fun registerApi31() {
         val callback = object : TelephonyCallback(), TelephonyCallback.CallStateListener {
             override fun onCallStateChanged(state: Int) {
-                handleCallState(state)
+                handleCallState(state, null)
             }
         }
         telephonyManager.registerTelephonyCallback(context.mainExecutor, callback)
@@ -94,16 +120,17 @@ class CallRingObserver(
         val listener = object : PhoneStateListener() {
             @Deprecated("Deprecated in Java")
             override fun onCallStateChanged(state: Int, phoneNumber: String?) {
-                handleCallState(state)
+                handleCallState(state, phoneNumber)
             }
         }
         telephonyManager.listen(listener, PhoneStateListener.LISTEN_CALL_STATE)
         legacyListener = listener
     }
 
-    private fun handleCallState(state: Int) {
+    private fun handleCallState(state: Int, phoneNumber: String?) {
         when (state) {
             TelephonyManager.CALL_STATE_RINGING -> {
+                CallContextHolder.recordSimRing(phoneNumber)
                 idleUnloadJob?.cancel()
                 preWarmJob?.cancel()
                 preWarmJob = scope.launch {
@@ -114,7 +141,7 @@ class CallRingObserver(
                 }
             }
             TelephonyManager.CALL_STATE_OFFHOOK -> {
-                // User answered cellular call directly -> abort pre-warm & unload AI RAM immediately
+                CallContextHolder.setSimRinging(false)
                 preWarmJob?.cancel()
                 idleUnloadJob?.cancel()
                 scope.launch {
@@ -124,7 +151,7 @@ class CallRingObserver(
                 }
             }
             TelephonyManager.CALL_STATE_IDLE -> {
-                // Wait brief handoff grace window in case *61* conditional forward hits SIP right away
+                CallContextHolder.setSimRinging(false)
                 idleUnloadJob?.cancel()
                 idleUnloadJob = scope.launch {
                     delay(4000L)

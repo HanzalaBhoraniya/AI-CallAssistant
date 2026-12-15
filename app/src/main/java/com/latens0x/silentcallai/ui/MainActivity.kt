@@ -183,6 +183,7 @@ class MainActivity : ComponentActivity() {
             add(Manifest.permission.POST_NOTIFICATIONS)
         }
         add(Manifest.permission.READ_PHONE_STATE)
+        add(Manifest.permission.READ_CALL_LOG)
         add(Manifest.permission.READ_CONTACTS)
         add(Manifest.permission.RECORD_AUDIO)
     }

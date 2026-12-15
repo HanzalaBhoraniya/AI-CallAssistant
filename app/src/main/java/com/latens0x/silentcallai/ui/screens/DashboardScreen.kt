@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -52,6 +53,7 @@ import com.latens0x.silentcallai.notifications.CallNotificationManager
 import com.latens0x.silentcallai.sip.SilentSipService
 import com.latens0x.silentcallai.sip.SipStatus
 import com.latens0x.silentcallai.telemetry.MemoryMonitor
+import com.latens0x.silentcallai.telephony.CallContextHolder
 import com.latens0x.silentcallai.ui.components.StatusIndicator
 import com.latens0x.silentcallai.ui.components.TelemetryCard
 import com.latens0x.silentcallai.ui.sandbox.VoiceSandboxController
@@ -75,6 +77,8 @@ fun DashboardScreen(
 
     val aiState by app.voiceAgentEngine.engineState.collectAsState()
     val sipStatus by SilentSipService.sipStatus.collectAsState()
+    val activeSipCall by SilentSipService.activeCallState.collectAsState()
+    val isSimRinging by CallContextHolder.isSimRinging.collectAsState()
     val settings by app.settingsRepository.settingsFlow.collectAsState(
         initial = com.latens0x.silentcallai.core.AssistantSettings()
     )
@@ -287,6 +291,93 @@ fun DashboardScreen(
                         }
                     }
                 )
+            }
+        }
+
+        // Live SIP & Call Status Card
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Live SIP & Call Status",
+                    style = MaterialTheme.typography.titleLarge
+                )
+
+                val regText = when (val st = sipStatus) {
+                    is SipStatus.Registered -> "SIP Registration: Registered"
+                    is SipStatus.Connecting -> "SIP Registration: Registering..."
+                    is SipStatus.InCall -> "SIP Registration: Registered (In Call)"
+                    is SipStatus.Error -> "SIP Auth / Network Error: ${st.message}"
+                    is SipStatus.Offline -> "SIP Registration: Offline"
+                }
+                val regColor = when (sipStatus) {
+                    is SipStatus.Registered, is SipStatus.InCall -> AccentGreen
+                    is SipStatus.Connecting -> AccentAmber
+                    is SipStatus.Error -> AccentRed
+                    is SipStatus.Offline -> Color.Gray
+                }
+                Text(
+                    text = regText,
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = regColor
+                )
+
+                val callStateText = when {
+                    activeSipCall.isActive ->
+                        "Call State: Active Silent SIP Call (${activeSipCall.callerLabel}) • ${activeSipCall.phase}"
+                    isSimRinging ->
+                        "Call State: SIM Ringing -> Pre-Warming AI"
+                    else ->
+                        "Call State: Idle"
+                }
+                val callStateColor = when {
+                    activeSipCall.isActive -> PrimaryCyan
+                    isSimRinging -> AccentAmber
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                }
+                Text(
+                    text = callStateText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = callStateColor
+                )
+
+                if (activeSipCall.isActive && activeSipCall.transcript.isNotEmpty()) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 180.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        activeSipCall.transcript.forEach { turn ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(MaterialTheme.shapes.small)
+                                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                                    .padding(8.dp)
+                            ) {
+                                Text(
+                                    text = turn.speaker,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (turn.speaker == "AI") PrimaryCyan else AccentGreen
+                                )
+                                Text(
+                                    text = turn.text,
+                                    style = MaterialTheme.typography.bodyLarge
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
 
