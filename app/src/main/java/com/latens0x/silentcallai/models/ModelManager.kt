@@ -49,8 +49,8 @@ class ModelManager(private val context: Context) {
     }
 
     private fun cleanupLegacyModels() {
-        // Reclaim storage from legacy English-only Zipformer ("stt") and Kokoro ("tts") folders
-        listOf("stt", "tts").forEach { legacyFolder ->
+        // Reclaim storage from legacy Zipformer ("stt"), Kokoro ("tts"), and Whisper Base ("whisper-base")
+        listOf("stt", "tts", "whisper-base").forEach { legacyFolder ->
             val dir = File(modelsRootDir, legacyFolder)
             if (dir.exists()) {
                 runCatching { dir.deleteRecursively() }
@@ -91,9 +91,9 @@ class ModelManager(private val context: Context) {
 
     fun getSttModelPaths(): SttModelPaths? {
         val dir = modelDir(ModelId.WHISPER_STT)
-        val encoder = findFileRecursive(dir, "base-encoder.int8.onnx") ?: return null
-        val decoder = findFileRecursive(dir, "base-decoder.int8.onnx") ?: return null
-        val tokens = findFileRecursive(dir, "base-tokens.txt") ?: return null
+        val encoder = findFileRecursive(dir, "tiny-encoder.int8.onnx") ?: return null
+        val decoder = findFileRecursive(dir, "tiny-decoder.int8.onnx") ?: return null
+        val tokens = findFileRecursive(dir, "tiny-tokens.txt") ?: return null
         if (encoder.length() < 1_000_000L || decoder.length() < 1_000_000L) return null
         return SttModelPaths(
             encoderPath = encoder.absolutePath,
@@ -200,6 +200,7 @@ class ModelManager(private val context: Context) {
     }
 
     suspend fun verifyAllModels(): Map<ModelId, Boolean> = withContext(Dispatchers.IO) {
+        cleanupLegacyModels()
         val results = mutableMapOf<ModelId, Boolean>()
         for (id in ModelId.entries) {
             updateState(id) { it.copy(status = ModelStatus.VERIFYING, errorMessage = null) }

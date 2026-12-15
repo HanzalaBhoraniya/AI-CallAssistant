@@ -19,13 +19,13 @@ enum class ModelId(
         primaryFilename = "Qwen3-1.7B-Q4_K_M.gguf"
     ),
     WHISPER_STT(
-        displayName = "Whisper Base Multilingual (int8)",
-        subtitle = "Auto Hindi, English & Hinglish VAD-segmented STT (~198 MB)",
-        downloadUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-base.tar.bz2",
-        expectedSizeBytes = 207_557_382L,
+        displayName = "Whisper Tiny Multilingual (int8)",
+        subtitle = "Fast ~0.9s Hindi, English & Hinglish VAD-segmented STT (~111 MB)",
+        downloadUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-tiny.tar.bz2",
+        expectedSizeBytes = 116_204_861L,
         isTarBz2Archive = true,
-        relativeFolder = "whisper-base",
-        primaryFilename = "base-encoder.int8.onnx"
+        relativeFolder = "whisper-tiny",
+        primaryFilename = "tiny-encoder.int8.onnx"
     ),
     SILERO_VAD(
         displayName = "Silero VAD",

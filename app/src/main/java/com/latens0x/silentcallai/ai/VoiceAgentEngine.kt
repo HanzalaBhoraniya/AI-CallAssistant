@@ -39,8 +39,8 @@ import kotlin.math.max
 
 enum class AiEngineState(val label: String) {
     DORMANT("Dormant (0 MB)"),
-    WARMING_UP("Pre-warming Models..."),
-    READY("Listening Ready"),
+    WARMING_UP("Warming AI..."),
+    READY("Listening (Speak Now)"),
     PROCESSING("Active Screening"),
     UNLOADING("Releasing RAM...")
 }
@@ -78,7 +78,9 @@ class VoiceAgentEngine(
     private var loadedPeakNativeDeltaMb: Long = 0L
 
     private val vadScratchBuffer = ArrayList<Float>(1024)
+    private val preSpeechRingBuffer = PcmRingBuffer(PRE_SPEECH_BUFFER_SAMPLES)
     private val activeSpeechBuffer = ArrayList<Float>(AppConstants.AI_SAMPLE_RATE * 12)
+    private var wasSpeechActive = false
 
     val outboundRingBuffer = PcmRingBuffer()
     val isSpeakingTts = AtomicBoolean(false)
@@ -113,7 +115,7 @@ class VoiceAgentEngine(
     }
 
     /**
-     * Loads Qwen3-1.7B, Piper VITS Hindi TTS, Whisper Base STT, and Silero VAD into RAM on demand.
+     * Loads Qwen3-1.7B, Piper VITS Hindi TTS, Whisper Tiny STT, and Silero VAD into RAM on demand.
      * Enforces 0 MB active AI RAM prior to invocation.
      */
     suspend fun preWarm(): Boolean = lifecycleMutex.withLock {
@@ -132,7 +134,7 @@ class VoiceAgentEngine(
             val missing = buildList {
                 if (llmFile == null) add("Qwen3 LLM")
                 if (vadFile == null) add("Silero VAD")
-                if (sttPaths == null) add("Whisper Base STT")
+                if (sttPaths == null) add("Whisper Tiny STT")
                 if (ttsPaths == null) add("Piper Hindi TTS")
             }.joinToString(", ")
             _lastLoadError.value = "Missing or incomplete model files: $missing"
@@ -143,12 +145,12 @@ class VoiceAgentEngine(
         _engineState.value = AiEngineState.WARMING_UP
         val pssBefore = Debug.MemoryInfo().also { Debug.getMemoryInfo(it) }
         baselineNativePssMb = pssBefore.nativePss.toLong() / 1024L
-        diagnostics?.startPreWarmTrace("Starting preWarm (Whisper+Piper+Qwen3)")
+        diagnostics?.startPreWarmTrace("Starting preWarm (Whisper-Tiny+Piper+Qwen3)")
 
         return@withLock withContext(Dispatchers.IO) {
             try {
-                // 1. Qwen3-1.7B-Instruct Q4_K_M via llama.cpp (2 threads, ctx=1024)
-                _preWarmStepText.value = "[1/4] Loading Qwen3-1.7B LLM..."
+                // 1. Qwen3-1.7B-Instruct Q4_K_M (2 threads for Cortex-A76 cores, ctx=1024)
+                _preWarmStepText.value = "[1/4] Warming Qwen3-1.7B LLM..."
                 diagnostics?.appendPreWarmStep("[1/4] Loading Qwen3-1.7B (ctx=1024, threads=2)")
                 llamaModel = Llama.loadModel(
                     modelPath = llmFile.absolutePath,
@@ -156,14 +158,14 @@ class VoiceAgentEngine(
                         contextSize = 1024,
                         threads = 2,
                         gpuLayers = 0,
-                        temperature = 0.7f,
-                        topP = 0.85f,
+                        temperature = 0.5f,
+                        topP = 0.8f,
                         topK = 20
                     )
                 )
 
                 // 2. Piper VITS Hindi Neural TTS (hi_IN-pratham-medium, ~64 MB)
-                _preWarmStepText.value = "[2/4] Loading Piper Hindi TTS..."
+                _preWarmStepText.value = "[2/4] Warming Piper Hindi TTS..."
                 diagnostics?.appendPreWarmStep("[2/4] Loading Piper VITS Hindi TTS (threads=2)")
                 tts = OfflineTts(
                     assetManager = null,
@@ -182,9 +184,9 @@ class VoiceAgentEngine(
                     )
                 )
 
-                // 3. Sherpa-ONNX Whisper Base int8 (language="" -> auto Hindi / English / Hinglish)
-                _preWarmStepText.value = "[3/4] Loading Whisper Base STT..."
-                diagnostics?.appendPreWarmStep("[3/4] Loading Whisper Base STT (threads=2)")
+                // 3. Sherpa-ONNX Whisper Tiny int8 (~42 MB weights, ~0.9s decode)
+                _preWarmStepText.value = "[3/4] Warming Whisper Tiny STT..."
+                diagnostics?.appendPreWarmStep("[3/4] Loading Whisper Tiny STT (threads=2)")
                 offlineRecognizer = OfflineRecognizer(
                     assetManager = null,
                     config = OfflineRecognizerConfig(
@@ -208,17 +210,17 @@ class VoiceAgentEngine(
                     )
                 )
 
-                // 4. Silero VAD (16 kHz, 400ms pause segmentation, 12s max segment)
-                _preWarmStepText.value = "[4/4] Loading Silero VAD..."
-                diagnostics?.appendPreWarmStep("[4/4] Loading Silero VAD")
+                // 4. Silero VAD (threshold=0.35, minSilence=0.35s, minSpeech=0.15s)
+                _preWarmStepText.value = "[4/4] Warming Silero VAD..."
+                diagnostics?.appendPreWarmStep("[4/4] Loading Silero VAD (threshold=0.35)")
                 vad = Vad(
                     assetManager = null,
                     config = VadModelConfig(
                         sileroVadModelConfig = SileroVadModelConfig(
                             model = vadFile.absolutePath,
-                            threshold = 0.5f,
-                            minSilenceDuration = 0.4f,
-                            minSpeechDuration = 0.25f,
+                            threshold = 0.35f,
+                            minSilenceDuration = 0.35f,
+                            minSpeechDuration = 0.15f,
                             windowSize = AppConstants.VAD_WINDOW_SAMPLES,
                             maxSpeechDuration = 12.0f
                         ),
@@ -231,11 +233,13 @@ class VoiceAgentEngine(
 
                 _livePartialTranscript.value = ""
                 vadScratchBuffer.clear()
+                preSpeechRingBuffer.clear()
                 activeSpeechBuffer.clear()
+                wasSpeechActive = false
                 bargeInTriggered.set(false)
                 isSpeakingTts.set(false)
                 outboundRingBuffer.clear()
-                _preWarmStepText.value = "All 4 models loaded"
+                _preWarmStepText.value = "Listening (Speak Now)"
                 diagnostics?.markPreWarmComplete()
                 _engineState.value = AiEngineState.READY
                 true
@@ -252,8 +256,8 @@ class VoiceAgentEngine(
     }
 
     /**
-     * Streams 16 kHz PCM into Silero VAD. On speech end (~400ms pause) or 12s buffer limit,
-     * transcribes the utterance via Whisper Base OfflineRecognizer.
+     * Streams 16 kHz PCM into Silero VAD with a rolling 320 ms (5120 samples) pre-speech
+     * ring buffer so short opening words like "Hello" are never clipped on the first try.
      */
     fun processCallerAudioChunk(
         samples: FloatArray,
@@ -286,6 +290,14 @@ class VoiceAgentEngine(
         var bargeInNow = false
 
         if (speechDetected) {
+            if (!wasSpeechActive) {
+                wasSpeechActive = true
+                // Prepend 320 ms pre-speech lead-in audio so opening syllables ("Hello") aren't clipped
+                val preSpeech = preSpeechRingBuffer.read(PRE_SPEECH_BUFFER_SAMPLES)
+                for (s in preSpeech) {
+                    activeSpeechBuffer.add(s)
+                }
+            }
             for (s in samples16k) {
                 activeSpeechBuffer.add(s)
             }
@@ -296,46 +308,44 @@ class VoiceAgentEngine(
                 isSpeakingTts.set(false)
                 onBargeInListener?.invoke()
             }
+        } else if (!wasSpeechActive) {
+            // Keep rolling 320 ms window warm before speech onset
+            preSpeechRingBuffer.write(samples16k)
+        } else {
+            // Trailing silence frames inside current segment before VAD commits endpoint
+            for (s in samples16k) {
+                activeSpeechBuffer.add(s)
+            }
         }
 
-        val collectedSegments = mutableListOf<FloatArray>()
+        var segmentEnded = false
         while (!currentVad.empty()) {
-            val seg = currentVad.front()
+            currentVad.front()
             currentVad.pop()
-            if (seg.samples.isNotEmpty()) {
-                collectedSegments.add(seg.samples)
-            }
-            activeSpeechBuffer.clear()
-        }
-
-        // Enforce 12-second max continuous speech buffer
-        if (collectedSegments.isEmpty() && activeSpeechBuffer.size >= MAX_SPEECH_SAMPLES) {
-            currentVad.flush()
-            while (!currentVad.empty()) {
-                val seg = currentVad.front()
-                currentVad.pop()
-                if (seg.samples.isNotEmpty()) {
-                    collectedSegments.add(seg.samples)
-                }
-            }
-            if (collectedSegments.isEmpty() && activeSpeechBuffer.isNotEmpty()) {
-                collectedSegments.add(activeSpeechBuffer.toFloatArray())
-            }
-            activeSpeechBuffer.clear()
-            currentVad.reset()
+            segmentEnded = true
         }
 
         var finalizedText: String? = null
-        if (collectedSegments.isNotEmpty()) {
-            val combined = if (collectedSegments.size == 1) {
-                collectedSegments[0]
-            } else {
-                AudioResampler.concatFloatChunks(collectedSegments)
+        if (segmentEnded || (wasSpeechActive && activeSpeechBuffer.size >= MAX_SPEECH_SAMPLES)) {
+            if (!segmentEnded) {
+                currentVad.flush()
+                while (!currentVad.empty()) {
+                    currentVad.front()
+                    currentVad.pop()
+                }
+                currentVad.reset()
             }
-            _livePartialTranscript.value = "Transcribing speech..."
-            finalizedText = decodeWhisperSegment(currentRecognizer, combined)
+            val utteranceSamples = activeSpeechBuffer.toFloatArray()
+            activeSpeechBuffer.clear()
+            preSpeechRingBuffer.clear()
+            wasSpeechActive = false
+
+            if (utteranceSamples.size >= MIN_UTTERANCE_SAMPLES) {
+                _livePartialTranscript.value = "Transcribing..."
+                finalizedText = decodeWhisperSegment(currentRecognizer, utteranceSamples)
+            }
             _livePartialTranscript.value = ""
-        } else if (!speechDetected && _livePartialTranscript.value.isNotEmpty()) {
+        } else if (!speechDetected && !wasSpeechActive && _livePartialTranscript.value.isNotEmpty()) {
             _livePartialTranscript.value = ""
         }
 
@@ -349,13 +359,14 @@ class VoiceAgentEngine(
 
     fun resetAudioBuffers() {
         vadScratchBuffer.clear()
+        preSpeechRingBuffer.clear()
         activeSpeechBuffer.clear()
+        wasSpeechActive = false
         runCatching { vad?.reset() }
         _livePartialTranscript.value = ""
     }
 
     private fun decodeWhisperSegment(recognizer: OfflineRecognizer, samples: FloatArray): String? {
-        if (samples.size < AppConstants.AI_SAMPLE_RATE / 5) return null
         return synchronized(sttLock) {
             try {
                 val text = recognizer.createStream().let { stream ->
@@ -384,8 +395,8 @@ class VoiceAgentEngine(
     }
 
     /**
-     * Generates a natural, non-scripted Hinglish conversational reply (Devanagari Hindi + natural English)
-     * with caller contact context and full multi-turn history.
+     * Generates a fast, crisp Hinglish Call-Screening Secretary reply (raw spoken text, zero JSON,
+     * /no_think prefill, maxTokens = 35) and streams each sentence immediately to Piper TTS.
      */
     fun streamReplySentences(
         callerUtterance: String,
@@ -398,24 +409,34 @@ class VoiceAgentEngine(
         bargeInTriggered.set(false)
 
         val resolvedOwner = ownerName.ifBlank { AppConstants.DEFAULT_OWNER_NAME }
-        val identityInstruction = if (!savedContactName.isNullOrBlank()) {
-            "Caller Identity: $savedContactName (Already saved in $resolvedOwner's phone contacts — DO NOT ask for their name; address them naturally by name or relation)."
+        val isFirstAiReply = history.none { it.speaker.equals("AI", ignoreCase = true) }
+
+        val identityRule = if (!savedContactName.isNullOrBlank()) {
+            "Caller is saved in contacts as '$savedContactName'. NEVER ask their name."
         } else {
-            "Caller Identity: Unknown number (Not saved in contacts — naturally find out who is calling if they haven't mentioned their name)."
+            "Caller is an unknown number. Ask who is calling and why if unknown."
+        }
+
+        val firstTurnRule = if (isFirstAiReply) {
+            if (!savedContactName.isNullOrBlank()) {
+                "This is your FIRST reply: greet $savedContactName, say $resolvedOwner is busy right now, and ask what message to pass."
+            } else {
+                "This is your FIRST reply: say you are $resolvedOwner's AI assistant, $resolvedOwner is busy right now, and ask who is calling and why."
+            }
+        } else {
+            "Follow-up turn: acknowledge their message, ask at most 1 brief clarifying question ONLY if time/urgency is unclear, or confirm passing the message to $resolvedOwner and say Dhanyavaad."
         }
 
         val systemPrompt = buildString {
-            append("/no_think\n")
-            append("You are $resolvedOwner's smart, helpful personal call assistant answering their phone while $resolvedOwner is busy/unavailable.\n")
-            append("$identityInstruction\n")
-            append("Language style: Speak in natural everyday Hindi/Hinglish (code-mixed Indian conversational tone). ")
-            append("Write Hindi words in clear Devanagari script (e.g., हाँ, बताइए, अभी, ठीक है, बोलिए) so the Hindi voice synthesizer reads them accurately, while keeping common English words (like lecture, call, msg, urgent, meeting, college, office) natural.\n")
-            append("Behavior: Follow whatever the caller says naturally, respond contextually to their questions, clarify only what is genuinely unclear, never follow a rigid checklist, never repeat things already discussed, and politely wrap up once you have their message. ")
-            append("Keep every reply crisp (1 to 2 short spoken sentences max). No markdown, bullet points, or emojis.")
+            append("You are $resolvedOwner's strict personal AI call-screening secretary answering an incoming phone call while $resolvedOwner is busy. ")
+            append("NEVER make casual small talk or hangout questions (never ask 'kaise ho', 'kya kar rahe ho', 'kya chal raha hai'). ")
+            append("$identityRule $firstTurnRule ")
+            append("Reply ONLY with raw spoken Hinglish in 1 to 2 short sentences (max 18 words). ")
+            append("Write Hindi words in Devanagari script and keep common English words (busy, call, message, urgent, lecture) in English. No JSON, markdown, or emojis. /no_think")
         }
 
         val conversationPrompt = buildString {
-            history.takeLast(8).forEach { turn ->
+            history.takeLast(4).forEach { turn ->
                 append(turn.speaker)
                 append(": ")
                 append(turn.text)
@@ -429,7 +450,7 @@ class VoiceAgentEngine(
                 append(callerUtterance)
                 append("\n")
             }
-            append("Assistant:")
+            append("Assistant: /no_think")
         }
 
         val rawText = inferenceMutex.withLock {
@@ -437,17 +458,22 @@ class VoiceAgentEngine(
                 model = model,
                 prompt = conversationPrompt,
                 systemPrompt = systemPrompt,
-                maxTokens = 60
+                maxTokens = 35
             ).text
         }
 
         val cleaned = stripThinkBlocks(rawText).trim()
-        if (cleaned.isEmpty()) {
-            emit("जी, बताइए क्या काम था? मैं $resolvedOwner को आपका message दे दूँगा।")
-            return@flow
+        val finalReply = if (cleaned.isEmpty()) {
+            if (!savedContactName.isNullOrBlank()) {
+                "Hello $savedContactName, मैं $resolvedOwner का AI assistant बोल रहा हूँ। वो अभी busy हैं—बताइए क्या message देना है?"
+            } else {
+                "Hello, मैं $resolvedOwner का AI assistant बोल रहा हूँ। वो अभी busy हैं—बताइए कौन बोल रहे हैं और क्या काम था?"
+            }
+        } else {
+            cleaned
         }
 
-        for (sentence in splitIntoSentences(cleaned)) {
+        for (sentence in splitIntoSentences(finalReply)) {
             if (bargeInTriggered.get()) break
             emit(sentence)
         }
@@ -516,8 +542,8 @@ class VoiceAgentEngine(
     }
 
     /**
-     * Extracts structured post-call metadata (callerName, urgency, summary) from the transcript,
-     * preserving savedContactName when available from Android Contacts.
+     * Extracts structured post-call metadata (callerName, urgency, summary) after call end
+     * so post-call summarization never delays real-time voice replies.
      */
     suspend fun generatePostCallSummary(
         transcript: List<ChatTurn>,
@@ -542,9 +568,9 @@ class VoiceAgentEngine(
         } else ""
 
         val systemPrompt =
-            "/no_think\nExtract call screening metadata and return ONLY valid JSON with keys: callerName, urgency (URGENT, NORMAL, or SPAM), summary (concise 1-2 sentence English/Hinglish summary)."
+            "Extract call screening metadata and return ONLY valid JSON with keys: callerName, urgency (URGENT, NORMAL, or SPAM), summary (concise 1-2 sentence English/Hinglish summary). /no_think"
         val prompt =
-            "${contactHint}Analyze this call transcript and return ONLY JSON:\n$formattedTranscript"
+            "${contactHint}Analyze this call transcript and return ONLY JSON:\n$formattedTranscript /no_think"
 
         return@withContext try {
             val raw = inferenceMutex.withLock {
@@ -552,7 +578,7 @@ class VoiceAgentEngine(
                     model = model,
                     prompt = prompt,
                     systemPrompt = systemPrompt,
-                    maxTokens = 120
+                    maxTokens = 100
                 ).text
             }
             val cleaned = stripThinkBlocks(raw)
@@ -598,7 +624,9 @@ class VoiceAgentEngine(
         bargeInTriggered.set(false)
         outboundRingBuffer.clear()
         vadScratchBuffer.clear()
+        preSpeechRingBuffer.clear()
         activeSpeechBuffer.clear()
+        wasSpeechActive = false
         _livePartialTranscript.value = ""
 
         runCatching { offlineRecognizer?.release() }
@@ -621,11 +649,11 @@ class VoiceAgentEngine(
         return text
             .replace(Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE), "")
             .replace(Regex("<think>[\\s\\S]*$", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("</?think>", RegexOption.IGNORE_CASE), "")
             .trim()
     }
 
     private fun splitIntoSentences(text: String): List<String> {
-        // Split on English punctuation (.!?) or Devanagari danda (।)
         val rawParts = text.split(Regex("(?<=[.!?।])\\s+"))
         return rawParts.map { it.trim() }.filter { it.isNotEmpty() }
     }
@@ -662,6 +690,9 @@ class VoiceAgentEngine(
     }
 
     companion object {
+        // 320 ms at 16 kHz = 5120 float samples
+        private const val PRE_SPEECH_BUFFER_SAMPLES = (AppConstants.AI_SAMPLE_RATE * 320) / 1000
         private const val MAX_SPEECH_SAMPLES = AppConstants.AI_SAMPLE_RATE * 12
+        private const val MIN_UTTERANCE_SAMPLES = AppConstants.AI_SAMPLE_RATE / 4
     }
 }

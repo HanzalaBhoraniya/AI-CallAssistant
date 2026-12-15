@@ -319,7 +319,7 @@ fun DashboardScreen(
                         onClick = onNavigateToModels,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Download AI Models (~1.38 GB)")
+                        Text("Download AI Models (~1.29 GB)")
                     }
                 } else if (!sandboxState.isSessionActive) {
                     OutlinedTextField(
@@ -329,13 +329,20 @@ fun DashboardScreen(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
+                    if (sandboxState.isBusy && !sandboxState.isSessionActive) {
+                        androidx.compose.material3.LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                     Button(
                         onClick = { sandboxController.startSandboxSession(simulatedPhoneNumber) },
                         enabled = !sandboxState.isBusy,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Icon(Icons.Filled.PlayArrow, contentDescription = null)
-                        Text("  Start Sandbox (Listen-First • Hinglish)")
+                        Text(
+                            if (sandboxState.isBusy) "  Warming AI..." else "  Start Sandbox (Warm AI -> Listen Now)"
+                        )
                     }
                 } else {
                     Row(

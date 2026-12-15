@@ -38,7 +38,7 @@ data class SandboxUiState(
     val isBusy: Boolean = false,
     val resolvedContactName: String? = null,
     val simulatedNumber: String = "",
-    val statusMessage: String = "Idle (0 MB AI RAM). Start Sandbox to test Whisper -> Qwen3 -> Piper Hindi.",
+    val statusMessage: String = "Idle (0 MB AI RAM). Start Sandbox to test Whisper Tiny -> Qwen3 -> Piper.",
     val transcript: List<ChatTurn> = emptyList(),
     val partialTranscript: String = ""
 )
@@ -86,7 +86,7 @@ class VoiceSandboxController(
                     isBusy = true,
                     resolvedContactName = contactName,
                     simulatedNumber = trimmedNumber,
-                    statusMessage = "Pre-warming Qwen3, Piper Hindi TTS, Whisper STT & Silero VAD...",
+                    statusMessage = "Warming AI...",
                     transcript = emptyList()
                 )
 
@@ -117,7 +117,7 @@ class VoiceSandboxController(
                     isSessionActive = true,
                     isBusy = false,
                     transcript = emptyList(),
-                    statusMessage = "Listening ($callerLabel)... Speak in Hindi/English or type below."
+                    statusMessage = "Listening (Speak Now) • $callerLabel"
                 )
 
                 // Automatically open mic if RECORD_AUDIO is granted
@@ -201,7 +201,7 @@ class VoiceSandboxController(
 
         _uiState.value = _uiState.value.copy(
             isMicListening = true,
-            statusMessage = "Listening at 16 kHz (Hindi / English / Hinglish)..."
+            statusMessage = "Listening (Speak Now) • Hindi / English / Hinglish"
         )
 
         micJob = scope.launch {
@@ -284,7 +284,7 @@ class VoiceSandboxController(
             _uiState.value = _uiState.value.copy(
                 isBusy = false,
                 statusMessage = if (_uiState.value.isMicListening) {
-                    "Listening at 16 kHz (Hindi / English / Hinglish)..."
+                    "Listening (Speak Now) • Hindi / English / Hinglish"
                 } else {
                     "Reply complete. Continue speaking/typing or End & Summarize."
                 }
