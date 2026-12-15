@@ -6,7 +6,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.ContextCompat
 import androidx.compose.ui.unit.dp
 import com.latens0x.silentcallai.notifications.CallNotificationManager
 import com.latens0x.silentcallai.telemetry.MemoryMonitor
