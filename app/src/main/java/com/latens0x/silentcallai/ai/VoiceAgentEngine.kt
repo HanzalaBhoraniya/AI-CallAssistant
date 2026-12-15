@@ -2,15 +2,14 @@ package com.latens0x.silentcallai.ai
 
 import android.os.Debug
 import com.k2fsa.sherpa.onnx.FeatureConfig
+import com.k2fsa.sherpa.onnx.OfflineModelConfig
+import com.k2fsa.sherpa.onnx.OfflineRecognizer
+import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OfflineTts
 import com.k2fsa.sherpa.onnx.OfflineTtsConfig
-import com.k2fsa.sherpa.onnx.OfflineTtsKokoroModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
-import com.k2fsa.sherpa.onnx.OnlineModelConfig
-import com.k2fsa.sherpa.onnx.OnlineRecognizer
-import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig
-import com.k2fsa.sherpa.onnx.OnlineStream
-import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
+import com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig
+import com.k2fsa.sherpa.onnx.OfflineWhisperModelConfig
 import com.k2fsa.sherpa.onnx.SileroVadModelConfig
 import com.k2fsa.sherpa.onnx.Vad
 import com.k2fsa.sherpa.onnx.VadModelConfig
@@ -41,8 +40,8 @@ import kotlin.math.max
 enum class AiEngineState(val label: String) {
     DORMANT("Dormant (0 MB)"),
     WARMING_UP("Pre-warming Models..."),
-    READY("Warm & Ready"),
-    PROCESSING("Active Call Screening"),
+    READY("Listening Ready"),
+    PROCESSING("Active Screening"),
     UNLOADING("Releasing RAM...")
 }
 
@@ -67,18 +66,19 @@ class VoiceAgentEngine(
 
     private val lifecycleMutex = Mutex()
     private val inferenceMutex = Mutex()
+    private val sttLock = Any()
     private val jsonParser = Json { ignoreUnknownKeys = true; isLenient = true }
 
     private var llamaModel: LlamaModel? = null
     private var vad: Vad? = null
-    private var recognizer: OnlineRecognizer? = null
-    private var recognizerStream: OnlineStream? = null
+    private var offlineRecognizer: OfflineRecognizer? = null
     private var tts: OfflineTts? = null
 
     private var baselineNativePssMb: Long = 0L
     private var loadedPeakNativeDeltaMb: Long = 0L
 
     private val vadScratchBuffer = ArrayList<Float>(1024)
+    private val activeSpeechBuffer = ArrayList<Float>(AppConstants.AI_SAMPLE_RATE * 12)
 
     val outboundRingBuffer = PcmRingBuffer()
     val isSpeakingTts = AtomicBoolean(false)
@@ -99,7 +99,7 @@ class VoiceAgentEngine(
     val preWarmStepText: StateFlow<String> = _preWarmStepText.asStateFlow()
 
     fun isWarm(): Boolean =
-        llamaModel?.isLoaded == true && vad != null && recognizer != null && tts != null
+        llamaModel?.isLoaded == true && vad != null && offlineRecognizer != null && tts != null
 
     fun estimatedActiveAiRamMb(): Long {
         if (!isWarm()) return 0L
@@ -113,7 +113,7 @@ class VoiceAgentEngine(
     }
 
     /**
-     * Loads Qwen3-1.7B, Zipformer STT, Silero VAD, and Kokoro-82M into RAM on demand.
+     * Loads Qwen3-1.7B, Piper VITS Hindi TTS, Whisper Base STT, and Silero VAD into RAM on demand.
      * Enforces 0 MB active AI RAM prior to invocation.
      */
     suspend fun preWarm(): Boolean = lifecycleMutex.withLock {
@@ -132,8 +132,8 @@ class VoiceAgentEngine(
             val missing = buildList {
                 if (llmFile == null) add("Qwen3 LLM")
                 if (vadFile == null) add("Silero VAD")
-                if (sttPaths == null) add("Zipformer STT")
-                if (ttsPaths == null) add("Kokoro TTS")
+                if (sttPaths == null) add("Whisper Base STT")
+                if (ttsPaths == null) add("Piper Hindi TTS")
             }.joinToString(", ")
             _lastLoadError.value = "Missing or incomplete model files: $missing"
             _engineState.value = AiEngineState.DORMANT
@@ -143,11 +143,11 @@ class VoiceAgentEngine(
         _engineState.value = AiEngineState.WARMING_UP
         val pssBefore = Debug.MemoryInfo().also { Debug.getMemoryInfo(it) }
         baselineNativePssMb = pssBefore.nativePss.toLong() / 1024L
-        diagnostics?.startPreWarmTrace("Starting preWarm")
+        diagnostics?.startPreWarmTrace("Starting preWarm (Whisper+Piper+Qwen3)")
 
         return@withLock withContext(Dispatchers.IO) {
             try {
-                // 1. Qwen3-1.7B-Instruct Q4_K_M via llama.cpp (contextSize=1024 saves ~150MB RAM on 6GB device)
+                // 1. Qwen3-1.7B-Instruct Q4_K_M via llama.cpp (2 threads, ctx=1024)
                 _preWarmStepText.value = "[1/4] Loading Qwen3-1.7B LLM..."
                 diagnostics?.appendPreWarmStep("[1/4] Loading Qwen3-1.7B (ctx=1024, threads=2)")
                 llamaModel = Llama.loadModel(
@@ -157,26 +157,24 @@ class VoiceAgentEngine(
                         threads = 2,
                         gpuLayers = 0,
                         temperature = 0.7f,
-                        topP = 0.8f,
+                        topP = 0.85f,
                         topK = 20
                     )
                 )
 
-                // 2. Kokoro-82M Neural TTS (numThreads=1 reduces ORT arena RAM)
-                _preWarmStepText.value = "[2/4] Loading Kokoro-82M TTS..."
-                diagnostics?.appendPreWarmStep("[2/4] Loading Kokoro TTS (threads=1)")
+                // 2. Piper VITS Hindi Neural TTS (hi_IN-pratham-medium, ~64 MB)
+                _preWarmStepText.value = "[2/4] Loading Piper Hindi TTS..."
+                diagnostics?.appendPreWarmStep("[2/4] Loading Piper VITS Hindi TTS (threads=2)")
                 tts = OfflineTts(
                     assetManager = null,
                     config = OfflineTtsConfig(
                         model = OfflineTtsModelConfig(
-                            kokoro = OfflineTtsKokoroModelConfig(
+                            vits = OfflineTtsVitsModelConfig(
                                 model = ttsPaths.modelPath,
-                                voices = ttsPaths.voicesPath,
                                 tokens = ttsPaths.tokensPath,
-                                dataDir = ttsPaths.dataDirPath,
-                                lengthScale = 1.0f
+                                dataDir = ttsPaths.dataDirPath
                             ),
-                            numThreads = 1,
+                            numThreads = 2,
                             debug = false,
                             provider = "cpu"
                         ),
@@ -184,35 +182,33 @@ class VoiceAgentEngine(
                     )
                 )
 
-                // 3. Sherpa-ONNX Streaming Zipformer STT
-                _preWarmStepText.value = "[3/4] Loading Zipformer STT..."
-                diagnostics?.appendPreWarmStep("[3/4] Loading Zipformer STT (threads=1)")
-                val onlineRecognizer = OnlineRecognizer(
+                // 3. Sherpa-ONNX Whisper Base int8 (language="" -> auto Hindi / English / Hinglish)
+                _preWarmStepText.value = "[3/4] Loading Whisper Base STT..."
+                diagnostics?.appendPreWarmStep("[3/4] Loading Whisper Base STT (threads=2)")
+                offlineRecognizer = OfflineRecognizer(
                     assetManager = null,
-                    config = OnlineRecognizerConfig(
+                    config = OfflineRecognizerConfig(
                         featConfig = FeatureConfig(
                             sampleRate = AppConstants.AI_SAMPLE_RATE,
                             featureDim = 80
                         ),
-                        modelConfig = OnlineModelConfig(
-                            transducer = OnlineTransducerModelConfig(
+                        modelConfig = OfflineModelConfig(
+                            whisper = OfflineWhisperModelConfig(
                                 encoder = sttPaths.encoderPath,
                                 decoder = sttPaths.decoderPath,
-                                joiner = sttPaths.joinerPath
+                                language = "",
+                                task = "transcribe"
                             ),
                             tokens = sttPaths.tokensPath,
-                            numThreads = 1,
+                            numThreads = 2,
                             provider = "cpu",
-                            modelType = "zipformer"
+                            modelType = "whisper"
                         ),
-                        enableEndpoint = true,
                         decodingMethod = "greedy_search"
                     )
                 )
-                recognizer = onlineRecognizer
-                recognizerStream = onlineRecognizer.createStream()
 
-                // 4. Silero VAD (16 kHz, windowSize = 512)
+                // 4. Silero VAD (16 kHz, 400ms pause segmentation, 12s max segment)
                 _preWarmStepText.value = "[4/4] Loading Silero VAD..."
                 diagnostics?.appendPreWarmStep("[4/4] Loading Silero VAD")
                 vad = Vad(
@@ -221,10 +217,10 @@ class VoiceAgentEngine(
                         sileroVadModelConfig = SileroVadModelConfig(
                             model = vadFile.absolutePath,
                             threshold = 0.5f,
-                            minSilenceDuration = 0.5f,
+                            minSilenceDuration = 0.4f,
                             minSpeechDuration = 0.25f,
                             windowSize = AppConstants.VAD_WINDOW_SAMPLES,
-                            maxSpeechDuration = 20.0f
+                            maxSpeechDuration = 12.0f
                         ),
                         sampleRate = AppConstants.AI_SAMPLE_RATE,
                         numThreads = 1,
@@ -235,6 +231,7 @@ class VoiceAgentEngine(
 
                 _livePartialTranscript.value = ""
                 vadScratchBuffer.clear()
+                activeSpeechBuffer.clear()
                 bargeInTriggered.set(false)
                 isSpeakingTts.set(false)
                 outboundRingBuffer.clear()
@@ -255,18 +252,17 @@ class VoiceAgentEngine(
     }
 
     /**
-     * Feeds caller PCM audio into Silero VAD + Zipformer streaming STT.
-     * Triggers an immediate barge-in interrupt if the caller speaks over active TTS playback.
+     * Streams 16 kHz PCM into Silero VAD. On speech end (~400ms pause) or 12s buffer limit,
+     * transcribes the utterance via Whisper Base OfflineRecognizer.
      */
     fun processCallerAudioChunk(
         samples: FloatArray,
         sampleRate: Int = AppConstants.AI_SAMPLE_RATE
     ): CallerAudioResult {
         val currentVad = vad
-        val currentRecognizer = recognizer
-        val currentStream = recognizerStream
+        val currentRecognizer = offlineRecognizer
 
-        if (currentVad == null || currentRecognizer == null || currentStream == null || samples.isEmpty()) {
+        if (currentVad == null || currentRecognizer == null || samples.isEmpty()) {
             return CallerAudioResult("", null, speechDetected = false, bargeInTriggered = false)
         }
 
@@ -277,7 +273,6 @@ class VoiceAgentEngine(
             samples
         }
 
-        // Feed exact 512-sample windows to Silero VAD
         for (s in samples16k) {
             vadScratchBuffer.add(s)
         }
@@ -290,9 +285,12 @@ class VoiceAgentEngine(
         val speechDetected = currentVad.isSpeechDetected()
         var bargeInNow = false
 
-        // Barge-in detection while TTS is speaking
-        if (speechDetected && isSpeakingTts.get()) {
-            if (bargeInTriggered.compareAndSet(false, true)) {
+        if (speechDetected) {
+            for (s in samples16k) {
+                activeSpeechBuffer.add(s)
+            }
+            _livePartialTranscript.value = "Caller speaking..."
+            if (isSpeakingTts.get() && bargeInTriggered.compareAndSet(false, true)) {
                 bargeInNow = true
                 outboundRingBuffer.clear()
                 isSpeakingTts.set(false)
@@ -300,77 +298,138 @@ class VoiceAgentEngine(
             }
         }
 
-        // Drain completed VAD segments
+        val collectedSegments = mutableListOf<FloatArray>()
         while (!currentVad.empty()) {
-            currentVad.front()
+            val seg = currentVad.front()
             currentVad.pop()
-        }
-
-        // Stream 16 kHz audio into Zipformer STT
-        currentStream.acceptWaveform(samples16k, AppConstants.AI_SAMPLE_RATE)
-        while (currentRecognizer.isReady(currentStream)) {
-            currentRecognizer.decode(currentStream)
-        }
-
-        val partial = currentRecognizer.getResult(currentStream).text.trim()
-        _livePartialTranscript.value = partial
-
-        var finalized: String? = null
-        if (currentRecognizer.isEndpoint(currentStream)) {
-            if (partial.isNotBlank()) {
-                finalized = partial
+            if (seg.samples.isNotEmpty()) {
+                collectedSegments.add(seg.samples)
             }
-            currentRecognizer.reset(currentStream)
+            activeSpeechBuffer.clear()
+        }
+
+        // Enforce 12-second max continuous speech buffer
+        if (collectedSegments.isEmpty() && activeSpeechBuffer.size >= MAX_SPEECH_SAMPLES) {
+            currentVad.flush()
+            while (!currentVad.empty()) {
+                val seg = currentVad.front()
+                currentVad.pop()
+                if (seg.samples.isNotEmpty()) {
+                    collectedSegments.add(seg.samples)
+                }
+            }
+            if (collectedSegments.isEmpty() && activeSpeechBuffer.isNotEmpty()) {
+                collectedSegments.add(activeSpeechBuffer.toFloatArray())
+            }
+            activeSpeechBuffer.clear()
+            currentVad.reset()
+        }
+
+        var finalizedText: String? = null
+        if (collectedSegments.isNotEmpty()) {
+            val combined = if (collectedSegments.size == 1) {
+                collectedSegments[0]
+            } else {
+                AudioResampler.concatFloatChunks(collectedSegments)
+            }
+            _livePartialTranscript.value = "Transcribing speech..."
+            finalizedText = decodeWhisperSegment(currentRecognizer, combined)
+            _livePartialTranscript.value = ""
+        } else if (!speechDetected && _livePartialTranscript.value.isNotEmpty()) {
             _livePartialTranscript.value = ""
         }
 
         return CallerAudioResult(
-            partialTranscript = partial,
-            finalizedUtterance = finalized,
+            partialTranscript = _livePartialTranscript.value,
+            finalizedUtterance = finalizedText,
             speechDetected = speechDetected,
             bargeInTriggered = bargeInNow
         )
     }
 
-    fun resetStreamingTranscript() {
-        val rec = recognizer ?: return
-        val stream = recognizerStream ?: return
-        rec.reset(stream)
+    fun resetAudioBuffers() {
+        vadScratchBuffer.clear()
+        activeSpeechBuffer.clear()
+        runCatching { vad?.reset() }
         _livePartialTranscript.value = ""
     }
 
+    private fun decodeWhisperSegment(recognizer: OfflineRecognizer, samples: FloatArray): String? {
+        if (samples.size < AppConstants.AI_SAMPLE_RATE / 5) return null
+        return synchronized(sttLock) {
+            try {
+                val text = recognizer.createStream().let { stream ->
+                    try {
+                        stream.acceptWaveform(samples, AppConstants.AI_SAMPLE_RATE)
+                        recognizer.decode(stream)
+                        recognizer.getResult(stream).text
+                    } finally {
+                        stream.release()
+                    }
+                }
+                cleanWhisperOutput(text)
+            } catch (t: Throwable) {
+                t.printStackTrace()
+                null
+            }
+        }
+    }
+
+    private fun cleanWhisperOutput(raw: String): String? {
+        val cleaned = raw
+            .replace(Regex("\\[.*?\\]|\\(.*?\\)"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        return cleaned.takeIf { it.length >= 2 }
+    }
+
     /**
-     * Generates a concise 1-2 sentence reply using Qwen3 (/no_think, maxTokens=45)
-     * and streams each completed sentence directly to Kokoro TTS.
+     * Generates a natural, non-scripted Hinglish conversational reply (Devanagari Hindi + natural English)
+     * with caller contact context and full multi-turn history.
      */
     fun streamReplySentences(
         callerUtterance: String,
         history: List<ChatTurn>,
-        ownerName: String
+        ownerName: String,
+        savedContactName: String? = null
     ): Flow<String> = flow {
         val model = llamaModel ?: return@flow
         _engineState.value = AiEngineState.PROCESSING
         bargeInTriggered.set(false)
 
+        val resolvedOwner = ownerName.ifBlank { AppConstants.DEFAULT_OWNER_NAME }
+        val identityInstruction = if (!savedContactName.isNullOrBlank()) {
+            "Caller Identity: $savedContactName (Already saved in $resolvedOwner's phone contacts — DO NOT ask for their name; address them naturally by name or relation)."
+        } else {
+            "Caller Identity: Unknown number (Not saved in contacts — naturally find out who is calling if they haven't mentioned their name)."
+        }
+
         val systemPrompt = buildString {
             append("/no_think\n")
-            append("You are SilentCall AI, a polite and concise private phone assistant screening an incoming call for ")
-            append(ownerName.ifBlank { AppConstants.DEFAULT_OWNER_NAME })
-            append(". Keep every reply under 2 short spoken sentences. ")
-            append("Ask for the caller's name, purpose, and urgency if not yet known. ")
-            append("Never use markdown, bullet points, or emojis.")
+            append("You are $resolvedOwner's smart, helpful personal call assistant answering their phone while $resolvedOwner is busy/unavailable.\n")
+            append("$identityInstruction\n")
+            append("Language style: Speak in natural everyday Hindi/Hinglish (code-mixed Indian conversational tone). ")
+            append("Write Hindi words in clear Devanagari script (e.g., हाँ, बताइए, अभी, ठीक है, बोलिए) so the Hindi voice synthesizer reads them accurately, while keeping common English words (like lecture, call, msg, urgent, meeting, college, office) natural.\n")
+            append("Behavior: Follow whatever the caller says naturally, respond contextually to their questions, clarify only what is genuinely unclear, never follow a rigid checklist, never repeat things already discussed, and politely wrap up once you have their message. ")
+            append("Keep every reply crisp (1 to 2 short spoken sentences max). No markdown, bullet points, or emojis.")
         }
 
         val conversationPrompt = buildString {
-            history.takeLast(6).forEach { turn ->
+            history.takeLast(8).forEach { turn ->
                 append(turn.speaker)
                 append(": ")
                 append(turn.text)
                 append("\n")
             }
-            append("Caller: ")
-            append(callerUtterance)
-            append("\nAssistant:")
+            val alreadyIncluded = history.lastOrNull()?.let {
+                it.speaker.equals("Caller", ignoreCase = true) && it.text == callerUtterance
+            } == true
+            if (!alreadyIncluded) {
+                append("Caller: ")
+                append(callerUtterance)
+                append("\n")
+            }
+            append("Assistant:")
         }
 
         val rawText = inferenceMutex.withLock {
@@ -378,13 +437,13 @@ class VoiceAgentEngine(
                 model = model,
                 prompt = conversationPrompt,
                 systemPrompt = systemPrompt,
-                maxTokens = 45
+                maxTokens = 60
             ).text
         }
 
         val cleaned = stripThinkBlocks(rawText).trim()
         if (cleaned.isEmpty()) {
-            emit("Could you please share your name and what you are calling about?")
+            emit("जी, बताइए क्या काम था? मैं $resolvedOwner को आपका message दे दूँगा।")
             return@flow
         }
 
@@ -395,12 +454,12 @@ class VoiceAgentEngine(
     }.flowOn(Dispatchers.Default)
 
     /**
-     * Synthesizes a single sentence via Kokoro-82M into the outbound PCM ring buffer
-     * and returns the generated audio at Kokoro's native sample rate (24 kHz).
+     * Synthesizes a single sentence via Piper VITS Hindi (22050 Hz) into the outbound PCM ring buffer
+     * and resamples cleanly to targetSampleRate (8/16 kHz SIP or 22050 Hz Sandbox).
      */
     suspend fun synthesizeSentence(
         sentence: String,
-        targetSampleRate: Int = 24000
+        targetSampleRate: Int = 22050
     ): Pair<FloatArray, Int>? = withContext(Dispatchers.Default) {
         val currentTts = tts ?: return@withContext null
         if (sentence.isBlank()) return@withContext null
@@ -417,7 +476,7 @@ class VoiceAgentEngine(
                 speed = 1.0f
             ) { chunk ->
                 if (bargeInTriggered.get()) {
-                    0 // Abort synthesis immediately on caller barge-in
+                    0
                 } else {
                     val resampled = if (ttsNativeRate != targetSampleRate) {
                         AudioResampler.resample(chunk, ttsNativeRate, targetSampleRate)
@@ -457,57 +516,70 @@ class VoiceAgentEngine(
     }
 
     /**
-     * Runs one structured extraction pass over the completed transcript to classify caller,
-     * urgency (URGENT | NORMAL | SPAM), and a concise summary for Room & lock-screen notifications.
+     * Extracts structured post-call metadata (callerName, urgency, summary) from the transcript,
+     * preserving savedContactName when available from Android Contacts.
      */
-    suspend fun generatePostCallSummary(transcript: List<ChatTurn>): PostCallSummary =
-        withContext(Dispatchers.Default) {
-            if (transcript.isEmpty()) {
-                return@withContext PostCallSummary(
-                    callerName = "Unknown Caller",
-                    urgency = "NORMAL",
-                    summary = "Caller connected but hung up before leaving a message."
-                )
-            }
-
-            val model = llamaModel
-            if (model == null || !model.isLoaded) {
-                return@withContext fallbackSummaryFromTranscript(transcript)
-            }
-
-            val formattedTranscript = transcript.joinToString("\n") { "${it.speaker}: ${it.text}" }
-            val systemPrompt =
-                "/no_think\nExtract call screening metadata and return ONLY valid JSON with keys: callerName, urgency (one of URGENT, NORMAL, SPAM), summary."
-            val prompt =
-                "Analyze this call transcript and return ONLY JSON:\n$formattedTranscript"
-
-            return@withContext try {
-                val raw = inferenceMutex.withLock {
-                    Llama.complete(
-                        model = model,
-                        prompt = prompt,
-                        systemPrompt = systemPrompt,
-                        maxTokens = 120
-                    ).text
-                }
-                val cleaned = stripThinkBlocks(raw)
-                val startIdx = cleaned.indexOf('{')
-                val endIdx = cleaned.lastIndexOf('}')
-                if (startIdx >= 0 && endIdx > startIdx) {
-                    val jsonStr = cleaned.substring(startIdx, endIdx + 1)
-                    val parsed = jsonParser.decodeFromString<PostCallSummary>(jsonStr)
-                    parsed.copy(
-                        callerName = parsed.callerName.ifBlank { "Unknown Caller" },
-                        urgency = normalizeUrgency(parsed.urgency),
-                        summary = parsed.summary.ifBlank { fallbackSummaryFromTranscript(transcript).summary }
-                    )
-                } else {
-                    fallbackSummaryFromTranscript(transcript)
-                }
-            } catch (_: Exception) {
-                fallbackSummaryFromTranscript(transcript)
-            }
+    suspend fun generatePostCallSummary(
+        transcript: List<ChatTurn>,
+        savedContactName: String? = null
+    ): PostCallSummary = withContext(Dispatchers.Default) {
+        if (transcript.isEmpty()) {
+            return@withContext PostCallSummary(
+                callerName = savedContactName ?: "Unknown Caller",
+                urgency = "NORMAL",
+                summary = "Caller connected but hung up before leaving a message."
+            )
         }
+
+        val model = llamaModel
+        if (model == null || !model.isLoaded) {
+            return@withContext fallbackSummaryFromTranscript(transcript, savedContactName)
+        }
+
+        val formattedTranscript = transcript.joinToString("\n") { "${it.speaker}: ${it.text}" }
+        val contactHint = if (!savedContactName.isNullOrBlank()) {
+            "Known Contact Name: $savedContactName\n"
+        } else ""
+
+        val systemPrompt =
+            "/no_think\nExtract call screening metadata and return ONLY valid JSON with keys: callerName, urgency (URGENT, NORMAL, or SPAM), summary (concise 1-2 sentence English/Hinglish summary)."
+        val prompt =
+            "${contactHint}Analyze this call transcript and return ONLY JSON:\n$formattedTranscript"
+
+        return@withContext try {
+            val raw = inferenceMutex.withLock {
+                Llama.complete(
+                    model = model,
+                    prompt = prompt,
+                    systemPrompt = systemPrompt,
+                    maxTokens = 120
+                ).text
+            }
+            val cleaned = stripThinkBlocks(raw)
+            val startIdx = cleaned.indexOf('{')
+            val endIdx = cleaned.lastIndexOf('}')
+            if (startIdx >= 0 && endIdx > startIdx) {
+                val jsonStr = cleaned.substring(startIdx, endIdx + 1)
+                val parsed = jsonParser.decodeFromString<PostCallSummary>(jsonStr)
+                val resolvedName = when {
+                    !savedContactName.isNullOrBlank() -> savedContactName
+                    parsed.callerName.isNotBlank() -> parsed.callerName
+                    else -> "Unknown Caller"
+                }
+                parsed.copy(
+                    callerName = resolvedName,
+                    urgency = normalizeUrgency(parsed.urgency),
+                    summary = parsed.summary.ifBlank {
+                        fallbackSummaryFromTranscript(transcript, savedContactName).summary
+                    }
+                )
+            } else {
+                fallbackSummaryFromTranscript(transcript, savedContactName)
+            }
+        } catch (_: Exception) {
+            fallbackSummaryFromTranscript(transcript, savedContactName)
+        }
+    }
 
     /**
      * Immediately frees all native LLM, STT, VAD, and TTS allocations so active AI RAM returns to 0 MB.
@@ -526,13 +598,11 @@ class VoiceAgentEngine(
         bargeInTriggered.set(false)
         outboundRingBuffer.clear()
         vadScratchBuffer.clear()
+        activeSpeechBuffer.clear()
         _livePartialTranscript.value = ""
 
-        runCatching { recognizerStream?.release() }
-        recognizerStream = null
-
-        runCatching { recognizer?.release() }
-        recognizer = null
+        runCatching { offlineRecognizer?.release() }
+        offlineRecognizer = null
 
         runCatching { vad?.release() }
         vad = null
@@ -555,7 +625,8 @@ class VoiceAgentEngine(
     }
 
     private fun splitIntoSentences(text: String): List<String> {
-        val rawParts = text.split(Regex("(?<=[.!?])\\s+"))
+        // Split on English punctuation (.!?) or Devanagari danda (।)
+        val rawParts = text.split(Regex("(?<=[.!?।])\\s+"))
         return rawParts.map { it.trim() }.filter { it.isNotEmpty() }
     }
 
@@ -568,11 +639,14 @@ class VoiceAgentEngine(
         }
     }
 
-    private fun fallbackSummaryFromTranscript(transcript: List<ChatTurn>): PostCallSummary {
+    private fun fallbackSummaryFromTranscript(
+        transcript: List<ChatTurn>,
+        savedContactName: String?
+    ): PostCallSummary {
         val callerLines = transcript.filter { it.speaker.equals("Caller", ignoreCase = true) }
             .joinToString(" ") { it.text }
             .trim()
-        val urgentKeywords = listOf("urgent", "emergency", "hospital", "doctor", "immediately", "asap")
+        val urgentKeywords = listOf("urgent", "emergency", "hospital", "doctor", "immediately", "asap", "ज़रूरी", "इमरजेंसी")
         val spamKeywords = listOf("warranty", "loan", "credit card", "offer", "prize", "promotion")
         val lower = callerLines.lowercase()
         val urgency = when {
@@ -581,9 +655,13 @@ class VoiceAgentEngine(
             else -> "NORMAL"
         }
         return PostCallSummary(
-            callerName = "Unknown Caller",
+            callerName = savedContactName ?: "Unknown Caller",
             urgency = urgency,
             summary = callerLines.ifBlank { "Screened call completed with no caller speech." }.take(220)
         )
+    }
+
+    companion object {
+        private const val MAX_SPEECH_SAMPLES = AppConstants.AI_SAMPLE_RATE * 12
     }
 }

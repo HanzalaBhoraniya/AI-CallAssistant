@@ -94,6 +94,7 @@ fun DashboardScreen(
     }
     val sandboxState by sandboxController.uiState.collectAsState()
     var typedCallerLine by remember { mutableStateOf("") }
+    var simulatedPhoneNumber by remember { mutableStateOf("") }
     var lastCrashReport by remember { mutableStateOf(app.crashDiagnostics.readLastReport()) }
 
     var telemetry by remember {
@@ -318,16 +319,23 @@ fun DashboardScreen(
                         onClick = onNavigateToModels,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Download AI Models (~1.55 GB)")
+                        Text("Download AI Models (~1.38 GB)")
                     }
                 } else if (!sandboxState.isSessionActive) {
+                    OutlinedTextField(
+                        value = simulatedPhoneNumber,
+                        onValueChange = { simulatedPhoneNumber = it },
+                        label = { Text("Optional: Caller number to test Contacts lookup") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                     Button(
-                        onClick = { sandboxController.startSandboxSession() },
+                        onClick = { sandboxController.startSandboxSession(simulatedPhoneNumber) },
                         enabled = !sandboxState.isBusy,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Icon(Icons.Filled.PlayArrow, contentDescription = null)
-                        Text("  Start Sandbox (Pre-warm STT -> Qwen3 -> Kokoro)")
+                        Text("  Start Sandbox (Listen-First • Hinglish)")
                     }
                 } else {
                     Row(

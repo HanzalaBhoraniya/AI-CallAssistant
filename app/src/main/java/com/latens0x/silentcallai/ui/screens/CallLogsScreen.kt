@@ -222,9 +222,16 @@ private fun CallLogCard(
             }
 
             Text(
-                text = "${record.callerName} (${record.callerNumber})",
+                text = record.callerName,
                 style = MaterialTheme.typography.titleLarge
             )
+            if (record.callerNumber.isNotBlank() && record.callerNumber != record.callerName) {
+                Text(
+                    text = record.callerNumber,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = PrimaryCyan
+                )
+            }
             Text(
                 text = record.summary,
                 style = MaterialTheme.typography.bodyLarge

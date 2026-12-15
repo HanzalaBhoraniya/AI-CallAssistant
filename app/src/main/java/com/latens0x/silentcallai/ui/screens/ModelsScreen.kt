@@ -143,7 +143,7 @@ fun ModelsScreen() {
                         )
                     ) {
                         Icon(Icons.Filled.Download, contentDescription = null)
-                        Text(if (anyDownloading) " Pause All" else " Download All (~1.55 GB)")
+                        Text(if (anyDownloading) " Pause All" else " Download All (~1.38 GB)")
                     }
                 }
 
@@ -190,7 +190,7 @@ fun ModelsScreen() {
         AlertDialog(
             onDismissRequest = { showClearDialog = false },
             title = { Text("Delete all downloaded AI weights?") },
-            text = { Text("This frees ~1.55 GB from internal storage. You will need to re-download before screening calls.") },
+            text = { Text("This frees ~1.38 GB from internal storage. You will need to re-download before screening calls.") },
             confirmButton = {
                 TextButton(
                     onClick = {

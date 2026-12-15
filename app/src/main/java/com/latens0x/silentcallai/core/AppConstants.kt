@@ -19,10 +19,12 @@ object AppConstants {
     const val ACTION_COPY_SUMMARY = "com.latens0x.silentcallai.ACTION_COPY_SUMMARY"
 
     const val DEFAULT_OWNER_NAME = "Hanzala"
-    const val DEFAULT_GREETING =
-        "Hello, %OWNER% isn't available right now, so I'm their private AI assistant. May I take your name and the reason for your call?"
+    const val SILENCE_CHECKIN_DELAY_MS = 4000L
+    const val SILENCE_CHECKIN_TEXT_TTS = "हैलो? हाँ, बोलिए?"
+    const val SILENCE_CHECKIN_TEXT_LOG = "Hello? Haan, boliye?"
     const val DEFAULT_MAX_CALL_DURATION_SEC = 90
 
     const val AI_SAMPLE_RATE = 16000
+    const val PIPER_SAMPLE_RATE = 22050
     const val VAD_WINDOW_SAMPLES = 512
 }

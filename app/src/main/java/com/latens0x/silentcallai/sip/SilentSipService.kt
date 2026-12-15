@@ -12,6 +12,7 @@ import android.os.IBinder
 import android.os.Looper
 import androidx.core.content.ContextCompat
 import com.latens0x.silentcallai.ai.audio.AudioResampler
+import com.latens0x.silentcallai.contacts.ContactLookupHelper
 import com.latens0x.silentcallai.core.AppConstants
 import com.latens0x.silentcallai.core.SilentCallApplication
 import com.latens0x.silentcallai.core.SipTransportOption
@@ -61,6 +62,7 @@ class SilentSipService : Service() {
     private var linphoneCore: Core? = null
     private var activeCallJob: Job? = null
     private var activeCallRef: Call? = null
+    private var activeSavedContactName: String? = null
     private val callFinalized = AtomicBoolean(false)
     private val turnFileCounter = AtomicInteger(0)
 
@@ -270,9 +272,12 @@ class SilentSipService : Service() {
     private fun handleIncomingSipCall(core: Core, call: Call, remoteCaller: String) {
         callFinalized.set(false)
         activeCallRef = call
+        activeSavedContactName = ContactLookupHelper.lookupDisplayName(applicationContext, remoteCaller)
         _isInCall.set(true)
-        _sipStatus.value = SipStatus.InCall(remoteCaller)
-        updateServiceNotification("Screening call silently: $remoteCaller")
+
+        val displayLabel = activeSavedContactName ?: remoteCaller
+        _sipStatus.value = SipStatus.InCall(displayLabel)
+        updateServiceNotification("Listening silently: $displayLabel")
 
         if (inboundWavFile.exists()) inboundWavFile.delete()
 
@@ -298,6 +303,9 @@ class SilentSipService : Service() {
         val engine = app.voiceAgentEngine
         currentTranscript.clear()
         callStartTimeMs = System.currentTimeMillis()
+        if (activeSavedContactName == null) {
+            activeSavedContactName = ContactLookupHelper.lookupDisplayName(applicationContext, remoteCaller)
+        }
 
         call.startRecording()
 
@@ -326,30 +334,39 @@ class SilentSipService : Service() {
                 }
             }
 
-            // 1. Speak customized greeting silently over SIP RTP
-            val greeting = settings.resolvedGreeting()
-            currentTranscript.add(ChatTurn("AI", greeting))
-            val greetingAudio = engine.synthesizeSentence(greeting, AppConstants.AI_SAMPLE_RATE)
-            if (greetingAudio != null) {
-                playPcmIntoCall(call, greetingAudio.first, greetingAudio.second)
-            }
+            // Listen-first flow: NO hardcoded welcome message on pickup.
+            // Speak a brief check-in only if the caller stays silent for 4.0s.
+            var hasCallerSpoken = false
+            var silenceCheckInSent = false
+            val pickupMs = System.currentTimeMillis()
 
-            // 2. Tail inbound WAV file & run live VAD -> STT -> Qwen3 -> Kokoro loop
             var readOffset = 44L
             var wavSampleRate = AppConstants.AI_SAMPLE_RATE
             val chunkBuffer = ByteArray(1280) // ~40ms at 16 kHz mono 16-bit
 
             val maxDurationMs = settings.maxCallDurationSec * 1000L
             while (isActive && _isInCall.get()) {
-                if (System.currentTimeMillis() - callStartTimeMs >= maxDurationMs) {
-                    val closing = "Thank you for calling. I've captured your message and will notify ${settings.ownerName} right away. Goodbye."
+                val now = System.currentTimeMillis()
+                if (now - callStartTimeMs >= maxDurationMs) {
+                    val closing = "ठीक है, मैं ${settings.ownerName} को आपका message दे दूँगा। धन्यवाद!"
                     currentTranscript.add(ChatTurn("AI", closing))
                     engine.synthesizeSentence(closing, AppConstants.AI_SAMPLE_RATE)?.let { (samples, rate) ->
                         playPcmIntoCall(call, samples, rate)
                     }
-                    delay(2000L)
+                    delay(1800L)
                     terminateCallSafely(call)
                     break
+                }
+
+                if (!hasCallerSpoken && !silenceCheckInSent && now - pickupMs >= AppConstants.SILENCE_CHECKIN_DELAY_MS) {
+                    silenceCheckInSent = true
+                    currentTranscript.add(ChatTurn("AI", AppConstants.SILENCE_CHECKIN_TEXT_LOG))
+                    engine.synthesizeSentence(
+                        AppConstants.SILENCE_CHECKIN_TEXT_TTS,
+                        AppConstants.AI_SAMPLE_RATE
+                    )?.let { (samples, rate) ->
+                        playPcmIntoCall(call, samples, rate)
+                    }
                 }
 
                 if (inboundWavFile.exists() && inboundWavFile.length() > readOffset + 320L) {
@@ -365,13 +382,18 @@ class SilentSipService : Service() {
                         readOffset += evenBytes
                         val floatSamples = AudioResampler.pcm16BytesToFloat(chunkBuffer, evenBytes)
                         val result = engine.processCallerAudioChunk(floatSamples, wavSampleRate)
+                        if (result.speechDetected) {
+                            hasCallerSpoken = true
+                        }
                         val utterance = result.finalizedUtterance
                         if (!utterance.isNullOrBlank()) {
+                            hasCallerSpoken = true
                             currentTranscript.add(ChatTurn("Caller", utterance))
                             engine.streamReplySentences(
                                 callerUtterance = utterance,
                                 history = currentTranscript.toList(),
-                                ownerName = settings.ownerName
+                                ownerName = settings.ownerName,
+                                savedContactName = activeSavedContactName
                             ).collect { sentence ->
                                 if (!engine.bargeInTriggered.get()) {
                                     currentTranscript.add(ChatTurn("AI", sentence))
@@ -408,7 +430,6 @@ class SilentSipService : Service() {
             }
         }
 
-        // Wait up to playback duration while checking for caller barge-in
         val app = application as SilentCallApplication
         val startMs = System.currentTimeMillis()
         while (System.currentTimeMillis() - startMs < durationMs + 150L) {
@@ -442,15 +463,17 @@ class SilentSipService : Service() {
         val app = application as SilentCallApplication
         val engine = app.voiceAgentEngine
         val snapshotTranscript = currentTranscript.toList()
+        val savedName = activeSavedContactName
+        activeSavedContactName = null
         val durationSec = if (callStartTimeMs > 0L) {
             ((System.currentTimeMillis() - callStartTimeMs) / 1000L).toInt().coerceAtLeast(1)
         } else 1
 
         serviceScope.launch {
-            val summary = engine.generatePostCallSummary(snapshotTranscript)
+            val summary = engine.generatePostCallSummary(snapshotTranscript, savedName)
             val record = CallRecordEntity(
                 callerNumber = remoteCaller,
-                callerName = summary.callerName,
+                callerName = savedName ?: summary.callerName,
                 timestampMs = System.currentTimeMillis(),
                 durationSeconds = durationSec,
                 urgency = summary.urgency,
@@ -462,7 +485,6 @@ class SilentSipService : Service() {
             val savedRecord = record.copy(id = insertedId)
             CallNotificationManager.showCallSummaryNotification(applicationContext, savedRecord)
 
-            // Immediate native memory release back to 0 MB active AI RAM
             engine.unloadModels()
             runCatching { inboundWavFile.delete() }
 

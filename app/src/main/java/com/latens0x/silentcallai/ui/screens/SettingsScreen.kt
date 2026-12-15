@@ -66,7 +66,6 @@ fun SettingsScreen() {
     var transport by remember { mutableStateOf(SipTransportOption.TLS) }
 
     var ownerName by remember { mutableStateOf("") }
-    var greeting by remember { mutableStateOf("") }
     var maxDurationSec by remember { mutableFloatStateOf(90f) }
 
     var forwardingNumber by remember { mutableStateOf("") }
@@ -77,7 +76,6 @@ fun SettingsScreen() {
         if (password.isEmpty() && savedSettings.sipPassword.isNotEmpty()) password = savedSettings.sipPassword
         transport = savedSettings.sipTransport
         if (ownerName.isEmpty()) ownerName = savedSettings.ownerName
-        if (greeting.isEmpty()) greeting = savedSettings.customGreeting
         maxDurationSec = savedSettings.maxCallDurationSec.toFloat()
         if (forwardingNumber.isEmpty() && savedSettings.forwardingNumber.isNotEmpty()) {
             forwardingNumber = savedSettings.forwardingNumber
@@ -181,12 +179,9 @@ fun SettingsScreen() {
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                OutlinedTextField(
-                    value = greeting,
-                    onValueChange = { greeting = it },
-                    label = { Text("Custom Greeting (%OWNER% inserts your name)") },
-                    minLines = 2,
-                    modifier = Modifier.fillMaxWidth()
+                Text(
+                    text = "Listen-First Mode: AI answers silently, waits for the caller to speak (with a 4s silence check-in), and converses naturally in Hindi/Hinglish.",
+                    style = MaterialTheme.typography.labelSmall
                 )
 
                 Text(
@@ -205,7 +200,6 @@ fun SettingsScreen() {
                         scope.launch {
                             app.settingsRepository.updatePersonaConfig(
                                 ownerName = ownerName,
-                                customGreeting = greeting,
                                 maxCallDurationSec = maxDurationSec.toInt()
                             )
                             Toast.makeText(context, "Persona settings saved", Toast.LENGTH_SHORT).show()

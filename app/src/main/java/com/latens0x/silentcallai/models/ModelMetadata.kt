@@ -11,39 +11,39 @@ enum class ModelId(
 ) {
     QWEN3_LLM(
         displayName = "Qwen3-1.7B-Instruct (Q4_K_M)",
-        subtitle = "On-device reasoning & conversational brain via llama.cpp (2 threads)",
+        subtitle = "On-device Hinglish conversational brain via llama.cpp (2 threads)",
         downloadUrl = "https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf",
         expectedSizeBytes = 1_107_409_472L,
         isTarBz2Archive = false,
         relativeFolder = "qwen3",
         primaryFilename = "Qwen3-1.7B-Q4_K_M.gguf"
     ),
-    ZIPFORMER_STT(
-        displayName = "Sherpa-ONNX Zipformer EN (20M)",
-        subtitle = "16 kHz streaming speech-to-text transducer (int8 quantized)",
-        downloadUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17.tar.bz2",
-        expectedSizeBytes = 127_887_156L,
+    WHISPER_STT(
+        displayName = "Whisper Base Multilingual (int8)",
+        subtitle = "Auto Hindi, English & Hinglish VAD-segmented STT (~198 MB)",
+        downloadUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-base.tar.bz2",
+        expectedSizeBytes = 207_557_382L,
         isTarBz2Archive = true,
-        relativeFolder = "stt",
-        primaryFilename = "encoder-epoch-99-avg-1.int8.onnx"
+        relativeFolder = "whisper-base",
+        primaryFilename = "base-encoder.int8.onnx"
     ),
     SILERO_VAD(
-        displayName = "Silero VAD v4/v5",
-        subtitle = "Ultra-light voice activity detector & barge-in interrupt",
+        displayName = "Silero VAD",
+        subtitle = "16 kHz utterance segmentation & barge-in detector (~0.6 MB)",
         downloadUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
         expectedSizeBytes = 643_854L,
         isTarBz2Archive = false,
         relativeFolder = "vad",
         primaryFilename = "silero_vad.onnx"
     ),
-    KOKORO_TTS(
-        displayName = "Kokoro-82M English TTS (v0.19)",
-        subtitle = "24 kHz neural voice synthesis with eSpeak-NG phonemizer",
-        downloadUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-en-v0_19.tar.bz2",
-        expectedSizeBytes = 319_625_534L,
+    PIPER_TTS(
+        displayName = "Piper VITS Hindi (Pratham Medium)",
+        subtitle = "Hindi / Hinglish neural voice synthesis at 22.05 kHz (~64 MB)",
+        downloadUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-hi_IN-pratham-medium.tar.bz2",
+        expectedSizeBytes = 67_238_438L,
         isTarBz2Archive = true,
-        relativeFolder = "tts",
-        primaryFilename = "model.onnx"
+        relativeFolder = "piper-hi",
+        primaryFilename = "hi_IN-pratham-medium.onnx"
     )
 }
 
@@ -70,13 +70,11 @@ data class ModelState(
 data class SttModelPaths(
     val encoderPath: String,
     val decoderPath: String,
-    val joinerPath: String,
     val tokensPath: String
 )
 
 data class TtsModelPaths(
     val modelPath: String,
-    val voicesPath: String,
     val tokensPath: String,
     val dataDirPath: String
 )

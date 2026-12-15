@@ -44,7 +44,18 @@ class ModelManager(private val context: Context) {
     val modelStates: StateFlow<Map<ModelId, ModelState>> = _modelStates.asStateFlow()
 
     init {
+        cleanupLegacyModels()
         refreshStates()
+    }
+
+    private fun cleanupLegacyModels() {
+        // Reclaim storage from legacy English-only Zipformer ("stt") and Kokoro ("tts") folders
+        listOf("stt", "tts").forEach { legacyFolder ->
+            val dir = File(modelsRootDir, legacyFolder)
+            if (dir.exists()) {
+                runCatching { dir.deleteRecursively() }
+            }
+        }
     }
 
     fun refreshStates() {
@@ -79,31 +90,28 @@ class ModelManager(private val context: Context) {
     }
 
     fun getSttModelPaths(): SttModelPaths? {
-        val dir = modelDir(ModelId.ZIPFORMER_STT)
-        val encoder = findFileRecursive(dir, "encoder-epoch-99-avg-1.int8.onnx") ?: return null
-        val decoder = findFileRecursive(dir, "decoder-epoch-99-avg-1.onnx") ?: return null
-        val joiner = findFileRecursive(dir, "joiner-epoch-99-avg-1.int8.onnx") ?: return null
-        val tokens = findFileRecursive(dir, "tokens.txt") ?: return null
+        val dir = modelDir(ModelId.WHISPER_STT)
+        val encoder = findFileRecursive(dir, "base-encoder.int8.onnx") ?: return null
+        val decoder = findFileRecursive(dir, "base-decoder.int8.onnx") ?: return null
+        val tokens = findFileRecursive(dir, "base-tokens.txt") ?: return null
+        if (encoder.length() < 1_000_000L || decoder.length() < 1_000_000L) return null
         return SttModelPaths(
             encoderPath = encoder.absolutePath,
             decoderPath = decoder.absolutePath,
-            joinerPath = joiner.absolutePath,
             tokensPath = tokens.absolutePath
         )
     }
 
     fun getTtsModelPaths(): TtsModelPaths? {
-        val dir = modelDir(ModelId.KOKORO_TTS)
-        val model = findFileRecursive(dir, "model.onnx") ?: return null
-        val voices = findFileRecursive(dir, "voices.bin") ?: return null
+        val dir = modelDir(ModelId.PIPER_TTS)
+        val model = findFileRecursive(dir, "hi_IN-pratham-medium.onnx") ?: return null
         val tokens = findFileRecursive(dir, "tokens.txt") ?: return null
         val dataDir = findDirectoryRecursive(dir, "espeak-ng-data") ?: return null
-        if (dataDir.listFiles().isNullOrEmpty()) return null
+        if (model.length() < 10_000_000L || dataDir.listFiles().isNullOrEmpty()) return null
         val phontab = File(dataDir, "phontab")
         if (!phontab.exists() || phontab.length() == 0L) return null
         return TtsModelPaths(
             modelPath = model.absolutePath,
-            voicesPath = voices.absolutePath,
             tokensPath = tokens.absolutePath,
             dataDirPath = dataDir.absolutePath
         )
@@ -124,13 +132,11 @@ class ModelManager(private val context: Context) {
         val targetFile = File(dir, id.primaryFilename)
 
         try {
-            // Skip download if already valid on disk
             if (inspectDiskState(id).status == ModelStatus.READY) {
                 refreshStates()
                 return@withContext Result.success(Unit)
             }
 
-            // Disk space check (protect 128 GB internal flash)
             val existingPartBytes = if (partFile.exists()) partFile.length() else 0L
             val safetyBufferBytes = if (id.isTarBz2Archive) id.expectedSizeBytes * 2 else 150L * 1024L * 1024L
             val requiredFreeBytes = (id.expectedSizeBytes - existingPartBytes).coerceAtLeast(0L) + safetyBufferBytes
@@ -220,6 +226,7 @@ class ModelManager(private val context: Context) {
     suspend fun deleteAllModels() = withContext(Dispatchers.IO) {
         cancelAllDownloads()
         ModelId.entries.forEach { modelDir(it).deleteRecursively() }
+        cleanupLegacyModels()
         refreshStates()
     }
 
@@ -300,32 +307,36 @@ class ModelManager(private val context: Context) {
                                 entry = tarIn.nextEntry
                                 continue
                             }
-                            // Strip top-level folder (e.g. kokoro-en-v0_19/...) for predictable paths
-                            val cleanName = entry.name.trimStart('/').let { name ->
+
+                            val normalized = entry.name
+                                .replace('\\', '/')
+                                .removePrefix("./")
+                                .trimStart('/')
+
+                            // Strip top-level archive folder (e.g. sherpa-onnx-whisper-base/ or vits-piper-hi_IN-pratham-medium/)
+                            val cleanName = normalized.let { name ->
                                 val slashIdx = name.indexOf('/')
                                 if (slashIdx > 0 && slashIdx < name.length - 1) {
                                     name.substring(slashIdx + 1)
+                                } else if (slashIdx == name.length - 1) {
+                                    ""
                                 } else {
                                     name
                                 }
                             }
 
-                            if (cleanName.isNotEmpty() && !entry.name.endsWith("/")) {
+                            if (cleanName.isNotEmpty() && !entry.isDirectory && !entry.name.endsWith("/")) {
                                 val outFile = File(destDir, cleanName)
                                 val outCanonical = outFile.canonicalPath
                                 if (!outCanonical.startsWith(destCanonical + File.separator)) {
                                     throw SecurityException("Blocked invalid tar entry: ${entry.name}")
                                 }
-                                if (entry.isDirectory) {
-                                    outFile.mkdirs()
-                                } else {
-                                    outFile.parentFile?.mkdirs()
-                                    FileOutputStream(outFile).use { fos ->
-                                        while (true) {
-                                            val count = tarIn.read(buffer)
-                                            if (count == -1) break
-                                            fos.write(buffer, 0, count)
-                                        }
+                                outFile.parentFile?.mkdirs()
+                                FileOutputStream(outFile).use { fos ->
+                                    while (true) {
+                                        val count = tarIn.read(buffer)
+                                        if (count == -1) break
+                                        fos.write(buffer, 0, count)
                                     }
                                 }
                             } else if (entry.isDirectory && cleanName.isNotEmpty()) {
@@ -353,16 +364,14 @@ class ModelManager(private val context: Context) {
                 val file = getVadModelFile() ?: return null
                 sha256Prefix(file)
             }
-            ModelId.ZIPFORMER_STT -> {
+            ModelId.WHISPER_STT -> {
                 val paths = getSttModelPaths() ?: return null
                 val enc = File(paths.encoderPath)
-                if (enc.length() < 1_000_000L) return null
                 sha256Prefix(enc)
             }
-            ModelId.KOKORO_TTS -> {
+            ModelId.PIPER_TTS -> {
                 val paths = getTtsModelPaths() ?: return null
                 val model = File(paths.modelPath)
-                if (model.length() < 10_000_000L) return null
                 sha256Prefix(model)
             }
         }
@@ -401,8 +410,8 @@ class ModelManager(private val context: Context) {
         val ready = when (id) {
             ModelId.QWEN3_LLM -> getLlmModelFile() != null
             ModelId.SILERO_VAD -> getVadModelFile() != null
-            ModelId.ZIPFORMER_STT -> getSttModelPaths() != null
-            ModelId.KOKORO_TTS -> getTtsModelPaths() != null
+            ModelId.WHISPER_STT -> getSttModelPaths() != null
+            ModelId.PIPER_TTS -> getTtsModelPaths() != null
         }
 
         val partFile = File(dir, if (id.isTarBz2Archive) "archive.tar.bz2.part" else "${id.primaryFilename}.part")
