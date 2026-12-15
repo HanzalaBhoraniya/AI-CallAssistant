@@ -199,7 +199,7 @@ class SilentSipService : Service() {
                     domain = settings.sipDomain,
                     username = settings.sipUsername,
                     password = settings.sipPassword,
-                    transport = settings.sipTransport
+                    transportOption = settings.sipTransport
                 )
             }
         }
@@ -276,12 +276,16 @@ class SilentSipService : Service() {
 
         if (inboundWavFile.exists()) inboundWavFile.delete()
 
-        val callParams = core.createCallParams(call).apply {
+        val callParams = core.createCallParams(call)?.apply {
             isAudioEnabled = true
             isVideoEnabled = false
             recordFile = inboundWavFile.absolutePath
         }
-        call.acceptWithParams(callParams)
+        if (callParams != null) {
+            call.acceptWithParams(callParams)
+        } else {
+            call.accept()
+        }
     }
 
     private val currentTranscript = mutableListOf<ChatTurn>()
