@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <include domain="file" path="models" />
+    <include domain="database" path="silent_call_db" />
+</full-backup-content>

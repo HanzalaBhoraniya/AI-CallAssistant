@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <include domain="file" path="models" />
+        <include domain="database" path="silent_call_db" />
+    </cloud-backup>
+    <device-transfer>
+        <include domain="file" path="models" />
+        <include domain="database" path="silent_call_db" />
+    </device-transfer>
+</data-extraction-rules>
