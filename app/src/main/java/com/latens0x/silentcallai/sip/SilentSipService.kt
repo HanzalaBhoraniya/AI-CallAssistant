@@ -14,6 +14,7 @@ import androidx.core.content.ContextCompat
 import com.latens0x.silentcallai.ai.audio.AudioResampler
 import com.latens0x.silentcallai.contacts.ContactLookupHelper
 import com.latens0x.silentcallai.core.AppConstants
+import com.latens0x.silentcallai.core.AssistantSettings
 import com.latens0x.silentcallai.core.SilentCallApplication
 import com.latens0x.silentcallai.core.SipTransportOption
 import com.latens0x.silentcallai.data.CallRecordEntity
@@ -47,6 +48,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 sealed class SipStatus(val label: String) {
     data object Offline : SipStatus("Offline")
+    data class DirectListening(val port: Int = 5060) : SipStatus("Direct-IP :$port")
     data object Connecting : SipStatus("Registering...")
     data object Registered : SipStatus("Registered")
     data class InCall(val caller: String) : SipStatus("In Call: $caller")
@@ -201,31 +203,16 @@ class SilentSipService : Service() {
         val app = application as SilentCallApplication
         serviceScope.launch {
             val settings = app.settingsRepository.getCurrentSettings()
-            if (!settings.hasValidSipConfig) {
-                _sipStatus.value = SipStatus.Error("Configure SIP credentials in Settings")
-                updateServiceNotification("SIP unconfigured — open Settings")
-                return@launch
-            }
-
             mainHandler.post {
-                configureLinphoneCoreOnMain(
-                    domain = settings.sipDomain,
-                    username = settings.sipUsername,
-                    password = settings.sipPassword,
-                    transportOption = settings.sipTransport
-                )
+                configureLinphoneCoreOnMain(settings)
             }
         }
     }
 
-    private fun configureLinphoneCoreOnMain(
-        domain: String,
-        username: String,
-        password: String,
-        transportOption: SipTransportOption
-    ) {
+    private fun configureLinphoneCoreOnMain(settings: AssistantSettings) {
         try {
-            val core = linphoneCore ?: Factory.instance().createCore(null, null, applicationContext).also {
+            val factory = Factory.instance()
+            val core = linphoneCore ?: factory.createCore(null, null, applicationContext).also {
                 it.setUseFiles(true) // Strict headless mode: zero hardware speaker/earpiece/mic
                 it.setNativeRingingEnabled(false)
                 it.setRing(null)
@@ -237,40 +224,61 @@ class SilentSipService : Service() {
                 linphoneCore = it
             }
 
+            // Always bind UDP and TCP on port 5060 for zero-account Direct-IP SIP INVITEs
+            val transports = factory.createTransports().apply {
+                udpPort = DIRECT_SIP_PORT
+                tcpPort = DIRECT_SIP_PORT
+                tlsPort = if (settings.hasValidSipConfig && settings.sipTransport == SipTransportOption.TLS) {
+                    5061
+                } else {
+                    -1
+                }
+                dtlsPort = -1
+            }
+            core.transports = transports
+
             core.clearAccounts()
             core.clearAllAuthInfo()
 
-            val factory = Factory.instance()
-            val authInfo = factory.createAuthInfo(
-                username,
-                null,
-                password,
-                null,
-                null,
-                domain,
-                null
-            )
-            core.addAuthInfo(authInfo)
+            if (settings.hasValidSipConfig) {
+                val authInfo = factory.createAuthInfo(
+                    settings.sipUsername,
+                    null,
+                    settings.sipPassword,
+                    null,
+                    null,
+                    settings.sipDomain,
+                    null
+                )
+                core.addAuthInfo(authInfo)
 
-            val linphoneTransport = when (transportOption) {
-                SipTransportOption.UDP -> TransportType.Udp
-                SipTransportOption.TCP -> TransportType.Tcp
-                SipTransportOption.TLS -> TransportType.Tls
-            }
-
-            val params = core.createAccountParams().apply {
-                identityAddress = factory.createAddress("sip:$username@$domain")
-                serverAddress = factory.createAddress("sip:$domain")?.apply {
-                    transport = linphoneTransport
+                val linphoneTransport = when (settings.sipTransport) {
+                    SipTransportOption.UDP -> TransportType.Udp
+                    SipTransportOption.TCP -> TransportType.Tcp
+                    SipTransportOption.TLS -> TransportType.Tls
                 }
-                isRegisterEnabled = true
-            }
-            val account = core.createAccount(params)
-            core.addAccount(account)
-            core.defaultAccount = account
 
-            _sipStatus.value = SipStatus.Connecting
-            core.start()
+                val params = core.createAccountParams().apply {
+                    identityAddress = factory.createAddress("sip:${settings.sipUsername}@${settings.sipDomain}")
+                    serverAddress = factory.createAddress("sip:${settings.sipDomain}")?.apply {
+                        transport = linphoneTransport
+                    }
+                    isRegisterEnabled = true
+                }
+                val account = core.createAccount(params)
+                core.addAccount(account)
+                core.defaultAccount = account
+
+                _sipStatus.value = SipStatus.Connecting
+                core.start()
+            } else {
+                // Zero-account Direct-IP mode on UDP/TCP port 5060
+                core.defaultAccount = null
+                core.start()
+                val boundPort = core.transportsUsed?.udpPort?.takeIf { it > 0 } ?: DIRECT_SIP_PORT
+                _sipStatus.value = SipStatus.DirectListening(boundPort)
+                updateServiceNotification("Direct-IP SIP Ready (:$boundPort) • Listening Silently")
+            }
         } catch (e: Exception) {
             _sipStatus.value = SipStatus.Error(e.message ?: "Linphone init error")
             updateServiceNotification("SIP Init Error: ${e.message}")
@@ -565,12 +573,22 @@ class SilentSipService : Service() {
             engine.unloadModels()
             cleanupCacheAudioFiles()
 
-            _sipStatus.value = if (linphoneCore?.defaultAccount?.state == RegistrationState.Ok) {
-                SipStatus.Registered
-            } else {
-                SipStatus.Offline
+            val core = linphoneCore
+            when {
+                core?.defaultAccount?.state == RegistrationState.Ok -> {
+                    _sipStatus.value = SipStatus.Registered
+                    updateServiceNotification("SIP Registered • AI Dormant (0 MB)")
+                }
+                core != null && core.defaultAccount == null -> {
+                    val boundPort = core.transportsUsed?.udpPort?.takeIf { it > 0 } ?: DIRECT_SIP_PORT
+                    _sipStatus.value = SipStatus.DirectListening(boundPort)
+                    updateServiceNotification("Direct-IP SIP Ready (:$boundPort) • AI Dormant (0 MB)")
+                }
+                else -> {
+                    _sipStatus.value = SipStatus.Offline
+                    updateServiceNotification("SIP Idle • AI Dormant (0 MB)")
+                }
             }
-            updateServiceNotification("SIP Registered • AI Dormant (0 MB)")
         }
     }
 
@@ -598,6 +616,7 @@ class SilentSipService : Service() {
     }
 
     companion object {
+        const val DIRECT_SIP_PORT = 5060
         const val ACTION_START = "com.latens0x.silentcallai.sip.START"
         const val ACTION_STOP = "com.latens0x.silentcallai.sip.STOP"
         const val ACTION_REFRESH_REGISTRATION = "com.latens0x.silentcallai.sip.REFRESH"

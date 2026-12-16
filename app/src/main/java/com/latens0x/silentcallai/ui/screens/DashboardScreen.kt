@@ -16,6 +16,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CallEnd
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.PlayArrow
@@ -50,6 +51,7 @@ import androidx.compose.ui.unit.dp
 import com.latens0x.silentcallai.ai.AiEngineState
 import com.latens0x.silentcallai.core.SilentCallApplication
 import com.latens0x.silentcallai.notifications.CallNotificationManager
+import com.latens0x.silentcallai.sip.DirectIpHelper
 import com.latens0x.silentcallai.sip.SilentSipService
 import com.latens0x.silentcallai.sip.SipStatus
 import com.latens0x.silentcallai.telemetry.MemoryMonitor
@@ -100,6 +102,9 @@ fun DashboardScreen(
     var typedCallerLine by remember { mutableStateOf("") }
     var simulatedPhoneNumber by remember { mutableStateOf("") }
     var lastCrashReport by remember { mutableStateOf(app.crashDiagnostics.readLastReport()) }
+    var directEndpoints by remember {
+        mutableStateOf(DirectIpHelper.getActiveDirectSipEndpoints(SilentSipService.DIRECT_SIP_PORT))
+    }
 
     var telemetry by remember {
         mutableStateOf(
@@ -118,6 +123,7 @@ fun DashboardScreen(
                 isAiWarm = app.voiceAgentEngine.isWarm(),
                 activeAiRamMb = app.voiceAgentEngine.estimatedActiveAiRamMb()
             )
+            directEndpoints = DirectIpHelper.getActiveDirectSipEndpoints(SilentSipService.DIRECT_SIP_PORT)
             delay(2000L)
         }
     }
@@ -129,7 +135,7 @@ fun DashboardScreen(
     }
 
     val sipDotColor = when (sipStatus) {
-        is SipStatus.Registered, is SipStatus.InCall -> AccentGreen
+        is SipStatus.Registered, is SipStatus.DirectListening, is SipStatus.InCall -> AccentGreen
         is SipStatus.Connecting -> AccentAmber
         is SipStatus.Error -> AccentRed
         is SipStatus.Offline -> Color.Gray
@@ -199,7 +205,9 @@ fun DashboardScreen(
             )
             StatusIndicator(
                 label = "SIP: ${sipStatus.label}",
-                isActive = sipStatus is SipStatus.Registered || sipStatus is SipStatus.InCall,
+                isActive = sipStatus is SipStatus.Registered ||
+                    sipStatus is SipStatus.DirectListening ||
+                    sipStatus is SipStatus.InCall,
                 dotColor = sipDotColor,
                 modifier = Modifier.weight(1f)
             )
@@ -271,9 +279,9 @@ fun DashboardScreen(
                         )
                     } else if (!settings.hasValidSipConfig) {
                         Text(
-                            text = "Note: Configure SIP credentials in Settings for live calls.",
+                            text = "Direct-IP mode ready on UDP/TCP :5060 (no SIP account required).",
                             style = MaterialTheme.typography.labelSmall,
-                            color = AccentAmber
+                            color = PrimaryCyan
                         )
                     }
                 }
@@ -283,9 +291,9 @@ fun DashboardScreen(
                         scope.launch {
                             app.settingsRepository.setAssistantArmed(armed)
                             app.callRingObserver.registerIfPermitted()
-                            if (armed && settings.hasValidSipConfig) {
+                            if (armed) {
                                 SilentSipService.startService(context)
-                            } else if (!armed) {
+                            } else {
                                 SilentSipService.stopService(context)
                             }
                         }
@@ -311,14 +319,15 @@ fun DashboardScreen(
                 )
 
                 val regText = when (val st = sipStatus) {
-                    is SipStatus.Registered -> "SIP Registration: Registered"
+                    is SipStatus.DirectListening -> "Direct SIP Ready (UDP/TCP :${st.port})"
+                    is SipStatus.Registered -> "SIP Registration: Registered (Direct-IP :5060 active)"
                     is SipStatus.Connecting -> "SIP Registration: Registering..."
-                    is SipStatus.InCall -> "SIP Registration: Registered (In Call)"
+                    is SipStatus.InCall -> "SIP Active (In Call)"
                     is SipStatus.Error -> "SIP Auth / Network Error: ${st.message}"
-                    is SipStatus.Offline -> "SIP Registration: Offline"
+                    is SipStatus.Offline -> "SIP Listener: Offline"
                 }
                 val regColor = when (sipStatus) {
-                    is SipStatus.Registered, is SipStatus.InCall -> AccentGreen
+                    is SipStatus.Registered, is SipStatus.DirectListening, is SipStatus.InCall -> AccentGreen
                     is SipStatus.Connecting -> AccentAmber
                     is SipStatus.Error -> AccentRed
                     is SipStatus.Offline -> Color.Gray
@@ -328,6 +337,70 @@ fun DashboardScreen(
                     style = MaterialTheme.typography.bodyLarge,
                     color = regColor
                 )
+
+                val primaryEndpoint = directEndpoints.firstOrNull()
+                if (primaryEndpoint != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(MaterialTheme.shapes.small)
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "Direct SIP Ready (${primaryEndpoint.interfaceLabel})",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AccentGreen
+                            )
+                            Text(
+                                text = primaryEndpoint.sipUri,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = PrimaryCyan
+                            )
+                        }
+                        Button(
+                            onClick = {
+                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                clipboard.setPrimaryClip(ClipData.newPlainText("Direct SIP URI", primaryEndpoint.sipUri))
+                                Toast.makeText(context, "Copied ${primaryEndpoint.sipUri}", Toast.LENGTH_SHORT).show()
+                            }
+                        ) {
+                            Icon(Icons.Filled.ContentCopy, contentDescription = null)
+                            Text(" Copy URI")
+                        }
+                    }
+
+                    directEndpoints.drop(1).forEach { extraEndpoint ->
+                        Text(
+                            text = "${extraEndpoint.interfaceLabel}: ${extraEndpoint.sipUri}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                } else {
+                    Text(
+                        text = "Direct SIP Ready: Connect Wi-Fi or Tailscale to get IPv4 URI",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AccentAmber
+                    )
+                }
+
+                if (sipStatus is SipStatus.Offline) {
+                    OutlinedButton(
+                        onClick = { SilentSipService.startService(context) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Start Direct-IP SIP Listener (:5060)")
+                    }
+                }
 
                 val callStateText = when {
                     activeSipCall.isActive ->

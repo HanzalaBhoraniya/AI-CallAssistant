@@ -22,7 +22,7 @@ class BootReceiver : BroadcastReceiver() {
             try {
                 app.callRingObserver.registerIfPermitted()
                 val settings = app.settingsRepository.getCurrentSettings()
-                if (settings.assistantArmed && settings.hasValidSipConfig) {
+                if (settings.assistantArmed) {
                     SilentSipService.startService(context.applicationContext)
                 }
             } finally {
